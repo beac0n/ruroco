@@ -77,11 +77,20 @@ mod tests {
         assert_eq!(colorize("INFO", "32", false), "INFO");
     }
 
+    /// `fail2ban/filter.d/ruroco.conf` matches this timestamp shape literally. Changing the format
+    /// here without updating that file silently stops fail2ban banning anything, which is exactly
+    /// how the millisecond fraction broke it once already: nothing failed, it just stopped working.
     #[test]
-    fn test_get_date_time_has_millisecond_resolution() {
+    fn test_get_date_time_shape_matches_the_fail2ban_filter() {
         let formatted = super::get_date_time();
+
         assert!(formatted.ends_with('Z'), "unexpected format: {formatted}");
         // YYYY-MM-DDTHH:MM:SS.mmmZ
         assert_eq!(formatted.len(), 24, "unexpected format: {formatted}");
+        let (date, rest) = formatted.split_at(10);
+        assert_eq!(date.match_indices('-').count(), 2, "unexpected date: {date}");
+        assert!(rest.starts_with('T'), "unexpected separator: {rest}");
+        assert_eq!(rest.match_indices(':').count(), 2, "unexpected time: {rest}");
+        assert_eq!(rest.match_indices('.').count(), 1, "unexpected fraction: {rest}");
     }
 }
