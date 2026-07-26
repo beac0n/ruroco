@@ -9,7 +9,7 @@
 //!   `--commands` independently of `config.toml`.
 
 use crate::common::blake2b_u64;
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, ensure, Context};
 use clap::Parser;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -43,8 +43,14 @@ pub struct ConfigCommander {
     /// `systemd/ruroco-commander.service`.
     #[serde(default)]
     pub socket_dir: Option<PathBuf>,
+    /// User the Unix socket is chowned to. Connecting needs *write* permission and the socket is
+    /// mode `0o204`, so this owner is the only thing that decides who may connect: it must be the
+    /// user the server runs as. Required; an empty value is rejected at config load.
     #[serde(default = "default_socket_user")]
     pub socket_user: String,
+    /// Group the Unix socket is chowned to. Cosmetic with the current `0o204` mode, whose group
+    /// bits are `0`: setting this alone does not let the server connect, only `socket_user` does.
+    /// Required nonetheless; an empty value is rejected at config load.
     #[serde(default = "default_socket_group")]
     pub socket_group: String,
     /// Allow non-routable client IPs (loopback, private, link-local, etc.) to reach the executed
@@ -66,8 +72,22 @@ impl ConfigCommander {
     }
 
     pub(crate) fn deserialize(data: &str) -> anyhow::Result<ConfigCommander> {
-        toml::from_str::<ConfigCommander>(data)
-            .with_context(|| "Could not deserialize ConfigCommander")
+        let config: ConfigCommander =
+            toml::from_str(data).with_context(|| "Could not deserialize ConfigCommander")?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.socket_user.trim().is_empty(),
+            "socket_user must not be empty, it has to name the user the server runs as"
+        );
+        ensure!(
+            !self.socket_group.trim().is_empty(),
+            "socket_group must not be empty, it has to name the group the server runs as"
+        );
+        Ok(())
     }
 }
 
@@ -237,6 +257,25 @@ mod tests {
         assert!(hash_map.values().any(|v| v.cmd == "echo hello"));
         assert!(hash_map.values().any(|v| v.cmd == "systemctl restart foo"));
         assert!(hash_map.values().all(|v| v.timeout == Duration::from_secs(DEFAULT_TIMEOUT_SECS)));
+    }
+
+    #[test]
+    fn test_deserialize_rejects_empty_socket_user_and_group() {
+        for field in ["socket_user", "socket_group"] {
+            let err =
+                ConfigCommander::deserialize(&format!("{field} = \"\"")).unwrap_err().to_string();
+            assert!(err.contains(field), "{field}: unexpected error: {err}");
+            assert!(err.contains("must not be empty"), "{field}: unexpected error: {err}");
+        }
+        // whitespace-only is empty too, since the value is trimmed before the chown
+        assert!(ConfigCommander::deserialize("socket_user = \"  \"").is_err());
+    }
+
+    #[test]
+    fn test_deserialize_defaults_socket_user_and_group_when_absent() {
+        let config = ConfigCommander::deserialize("config_dir = \"/etc/ruroco\"").unwrap();
+        assert_eq!(config.socket_user, "ruroco");
+        assert_eq!(config.socket_group, "ruroco");
     }
 
     #[test]

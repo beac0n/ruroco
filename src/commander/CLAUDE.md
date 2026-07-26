@@ -20,7 +20,15 @@ path (`with-server` is a superset of it). It trusts the Unix socket; see the thr
   the socket is created owner-only from its first instant, restoring the previous umask regardless
   of outcome - without this, `bind()` creates the file at a umask-dependent default and the
   explicit `chmod` to the real mode only runs after, leaving a window where the freshly bound (and
-  world-guessable-name) socket is connectable by anyone. Execution is sequential (no threads) with
+  world-guessable-name) socket is connectable by anyone.
+  Because mode `0o204` gives the group no bits at all, the socket's **owner is the only thing that
+  decides who can connect**, so `socket_group` is cosmetic and only `socket_user` matters. Both are
+  required: `change_file_ownership` treats an empty name as "don't chown", which would silently
+  leave the commander's own user as owner and fail every knock with permission denied on the
+  *server* side, far from the cause. `ConfigCommander::deserialize` therefore rejects an empty
+  value for either. The test-only `Default` still uses empty strings, so tests can bind a socket
+  without chowning to a real user, which needs root.
+  Execution is sequential (no threads) with
   a timeout: stdout/stderr go to temp files (never pipes, so a chatty command can't dead-lock the
   poll loop), `try_wait` is polled every 50ms, and at the deadline the whole process group gets
   SIGKILL and `sh` is reaped. The child is spawned with `process_group(0)` precisely so that group

@@ -7,8 +7,8 @@ address = "[::]:34020"
 config_dir = "/etc/ruroco/"  # OPTIONAL  - path where the configuration files (.pem and others) are saved
 blocklist_dir = "/var/lib/ruroco" # OPTIONAL - where blocklist.msgpck is persisted; defaults to config_dir. Set to the server's systemd StateDirectory so config_dir can stay read-only.
 socket_dir = "/run/ruroco"   # OPTIONAL  - where ruroco.socket lives; defaults to config_dir. Set to the commander's systemd RuntimeDirectory. Server and commander MUST use the same value.
-socket_user = "ruroco"       # OPTIONAL  - user of socket, facilitating communication between server and commander
-socket_group = "ruroco"      # OPTIONAL  - user group of socket, facilitating communication between server and commander
+socket_user = "ruroco"       # OPTIONAL - user the socket is chowned to; defaults to "ruroco". MUST be the user the server runs as: the socket is mode 0204, so its owner is the only one who can connect. May not be empty.
+socket_group = "ruroco"      # OPTIONAL - group the socket is chowned to; defaults to "ruroco". Cosmetic with mode 0204 (group bits are 0), so setting only this does NOT let the server connect. May not be empty either.
 
 # NOTE: commands live in a separate commands.toml (read only by the commander, installed root-owned with mode 0600), so
 # the unprivileged server process never loads them. See config/commands.toml.
