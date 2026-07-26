@@ -5,11 +5,15 @@ use crate::common::instance_lock::InstanceLock;
 use crate::common::logging::error;
 use crate::common::{change_file_ownership, info};
 use anyhow::{bail, Context};
+use nix::errno::Errno;
+use nix::sys::signal::{killpg, Signal};
 use nix::sys::stat::{umask, Mode};
+use nix::unistd::Pid;
 use std::fs::Permissions;
 use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -72,9 +76,9 @@ impl Commander {
         change_file_ownership(&self.socket_path, self.socket_user.trim(), self.socket_group.trim())
     }
 
-    /// Run `command` via `sh -c`, killing it (SIGKILL, the `sh` process only) once `timeout`
-    /// elapses. Output is captured through temp files instead of pipes so a chatty command can
-    /// never dead-lock on a full pipe buffer while we poll for its exit. Errors are logged, never
+    /// Run `command` via `sh -c`, SIGKILLing its whole process group once `timeout` elapses.
+    /// Output is captured through temp files instead of pipes so a chatty command can never
+    /// dead-lock on a full pipe buffer while we poll for its exit. Errors are logged, never
     /// returned: one bad command must not take down the accept loop.
     pub(super) fn run_command(&self, command: &str, timeout: Duration, ip: IpAddr) {
         if !self.allow_non_routable_ips && !Self::is_ip_allowed(ip) {
@@ -135,6 +139,8 @@ impl Commander {
             .env(format!("{ENV_PREFIX}IP"), ip.to_string())
             .stdout(stdout_file)
             .stderr(stderr_file)
+            // Own process group (pgid == sh's pid) so the timeout can kill the whole tree.
+            .process_group(0)
             .spawn()
             .with_context(|| format!("Could not spawn {command}"))?;
 
@@ -146,9 +152,7 @@ impl Commander {
             match child.try_wait().with_context(|| format!("Could not poll {command}"))? {
                 Some(status) => return Ok(CommandExit::Completed(status)),
                 None if deadline.is_some_and(|d| Instant::now() >= d) => {
-                    // SIGKILL the `sh` process only (not its process group); then reap it so no
-                    // zombie is left behind.
-                    child.kill().with_context(|| format!("Could not kill {command}"))?;
+                    Self::kill_process_group(&mut child, command)?;
                     child.wait().with_context(|| format!("Could not reap {command}"))?;
                     return Ok(CommandExit::TimedOut);
                 }
@@ -157,8 +161,18 @@ impl Commander {
         }
     }
 
-    /// `create_new` (`O_EXCL|O_CREAT`) so a pre-planted path is an error instead of something root
-    /// follows and truncates; `0600` so captured output is never world-readable.
+    fn kill_process_group(child: &mut std::process::Child, command: &str) -> anyhow::Result<()> {
+        match i32::try_from(child.id()).map(Pid::from_raw) {
+            // ESRCH: the group is already gone, which is the outcome we wanted anyway.
+            Ok(pgid) => match killpg(pgid, Signal::SIGKILL) {
+                Ok(()) | Err(Errno::ESRCH) => {}
+                Err(e) => error(format!("Could not kill process group of {command}: {e}")),
+            },
+            Err(e) => error(format!("Could not derive process group of {command}: {e}")),
+        }
+        child.kill().with_context(|| format!("Could not kill {command}"))
+    }
+
     fn create_output_file(path: &Path) -> std::io::Result<fs::File> {
         fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
     }
@@ -197,6 +211,26 @@ mod tests {
     use std::time::Duration;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn test_timeout_kills_grandchildren_too() {
+        use super::CommandExit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild.marker");
+        let command = format!("(sleep 1; touch {marker:?}) & sleep 30");
+
+        let (exit, _out, _err) = Commander::execute_with_timeout(
+            &command,
+            Duration::from_millis(200),
+            "127.0.0.1".parse().unwrap(),
+        )
+        .unwrap();
+
+        assert!(matches!(exit, CommandExit::TimedOut), "command should have timed out");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "grandchild survived the timeout and kept running");
+    }
 
     #[test]
     fn test_create_output_file_refuses_to_follow_a_planted_symlink() {

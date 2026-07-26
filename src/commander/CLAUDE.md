@@ -22,8 +22,13 @@ path (`with-server` is a superset of it). It trusts the Unix socket; see the thr
   explicit `chmod` to the real mode only runs after, leaving a window where the freshly bound (and
   world-guessable-name) socket is connectable by anyone. Execution is sequential (no threads) with
   a timeout: stdout/stderr go to temp files (never pipes, so a chatty command can't dead-lock the
-  poll loop), `try_wait` is polled every 50ms, and at the deadline the `sh` process (only, not its
-  group) gets SIGKILL and is reaped. Those temp files are opened with `create_new` (`O_EXCL`) and
+  poll loop), `try_wait` is polled every 50ms, and at the deadline the whole process group gets
+  SIGKILL and `sh` is reaped. The child is spawned with `process_group(0)` precisely so that group
+  exists: killing only `sh` left a backgrounded grandchild running, so the timeout bounded the
+  shell rather than the work. `kill_process_group` then kills `sh` directly as well, even when the
+  `killpg` succeeded. That is not belt-and-braces for its own sake: if the group kill ever does
+  nothing (no `process_group`, so the pgid names another group or none), the `wait` that follows
+  blocks for as long as the runaway command runs, turning a timeout into a hang. Those temp files are opened with `create_new` (`O_EXCL`) and
   mode `0600` via `create_output_file`, never `File::create`: the commander is root and the path
   lives in a world-writable temp dir, so a plain create would follow a pre-planted symlink and
   truncate whatever it points at. `O_EXCL` turns that into an error instead (fail closed, the
