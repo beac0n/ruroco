@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context};
 use std::io::Write;
 use std::os::unix::fs::chown;
 #[cfg(any(feature = "with-client", feature = "with-server"))]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -25,28 +25,51 @@ pub(crate) fn write_atomic_with_mode(
     tmp_os.push(format!(".{}.tmp", now_nanos()?));
     let tmp_path = PathBuf::from(tmp_os);
 
+    match write_tmp_then_rename(&tmp_path, path, contents, mode) {
+        Ok(()) => Ok(()),
+        // Leave no residue: "atomic" has to mean the target was replaced or nothing changed.
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(any(feature = "with-client", feature = "with-server"))]
+fn write_tmp_then_rename(
+    tmp_path: &Path,
+    path: &Path,
+    contents: &[u8],
+    mode: Option<u32>,
+) -> anyhow::Result<()> {
     {
+        // `create_new` (O_EXCL) rather than `create`: the temp path sits next to the target, and a
+        // plain create would follow a symlink planted there and write through it. `mode` here
+        // means the content is never briefly readable by more than the final mode allows.
         let mut f = fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
-            .open(&tmp_path)
+            .mode(mode.unwrap_or(0o600))
+            .open(tmp_path)
             .with_context(|| format!("open {}", tmp_path.display()))?;
 
         f.write_all(contents).with_context(|| format!("write tmp {}", tmp_path.display()))?;
         f.sync_all().with_context(|| format!("fsync tmp {}", tmp_path.display()))?;
     }
 
+    // Still needed after `mode` above, in the opposite direction: the kernel masks the requested
+    // mode with the umask, so `0o500` under `umask 0077` would open at `0o400` and the replaced
+    // binary would lose its exec bit.
     if let Some(mode) = mode {
-        let mut perms = fs::metadata(&tmp_path)
+        let mut perms = fs::metadata(tmp_path)
             .with_context(|| format!("stat tmp {}", tmp_path.display()))?
             .permissions();
         perms.set_mode(mode);
-        fs::set_permissions(&tmp_path, perms)
+        fs::set_permissions(tmp_path, perms)
             .with_context(|| format!("set mode on tmp {}", tmp_path.display()))?;
     }
 
-    fs::rename(&tmp_path, path)
+    fs::rename(tmp_path, path)
         .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()))?;
 
     // Best-effort: fsync the parent directory so the rename itself is durable.
@@ -260,6 +283,73 @@ mod tests {
             let result = write_atomic(&path, b"content");
             assert!(result.is_err());
             assert!(result.unwrap_err().to_string().contains("open "));
+        }
+
+        /// The requested mode has to survive a restrictive umask: `mode()` at open time is masked
+        /// by it, so `0o755` would land at `0o700` and a replaced binary would lose its exec bits
+        /// for group and other. The chmod after the write is what pins it.
+        #[test]
+        fn test_write_atomic_with_mode_is_not_narrowed_by_umask() {
+            use nix::sys::stat::{umask, Mode};
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("atomic_umask");
+            let previous = umask(Mode::from_bits_truncate(0o077));
+
+            let result = write_atomic_with_mode(&path, b"exec me", Some(0o755));
+
+            umask(previous);
+            result.unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
+        }
+
+        /// Without an explicit mode the temp file must still not be world-readable: nothing secret
+        /// goes through this path today, but a future caller that forgets a mode should get a
+        /// private file rather than a `0o644` one.
+        #[test]
+        fn test_write_atomic_defaults_to_owner_only() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("atomic_default_mode");
+
+            write_atomic(&path, b"private").unwrap();
+
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        /// `ruroco-server` is installed `0o500`, which has no owner-write bit. Applying the mode at
+        /// creation must not stop us writing through the descriptor we just opened.
+        #[test]
+        fn test_write_atomic_with_mode_without_owner_write() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("atomic_no_owner_write");
+
+            write_atomic_with_mode(&path, b"server binary", Some(0o500)).unwrap();
+
+            assert_eq!(fs::read(&path).unwrap(), b"server binary");
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o500);
+        }
+
+        #[test]
+        fn test_write_atomic_leaves_no_temp_file_when_it_fails() {
+            let dir = tempfile::tempdir().unwrap();
+            // A directory at the target path makes the final rename fail, after the temp file has
+            // already been created and written.
+            let path = dir.path().join("occupied");
+            fs::create_dir(&path).unwrap();
+
+            assert!(write_atomic(&path, b"content").is_err());
+
+            let leftover: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftover.is_empty(), "temp file left behind after failure: {leftover:?}");
         }
     }
 
