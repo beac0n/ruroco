@@ -285,9 +285,6 @@ mod tests {
             assert!(result.unwrap_err().to_string().contains("open "));
         }
 
-        /// The requested mode has to survive a restrictive umask: `mode()` at open time is masked
-        /// by it, so `0o755` would land at `0o700` and a replaced binary would lose its exec bits
-        /// for group and other. The chmod after the write is what pins it.
         #[test]
         fn test_write_atomic_with_mode_is_not_narrowed_by_umask() {
             use nix::sys::stat::{umask, Mode};
@@ -304,9 +301,6 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
         }
 
-        /// Without an explicit mode the temp file must still not be world-readable: nothing secret
-        /// goes through this path today, but a future caller that forgets a mode should get a
-        /// private file rather than a `0o644` one.
         #[test]
         fn test_write_atomic_defaults_to_owner_only() {
             use std::os::unix::fs::PermissionsExt;
@@ -319,8 +313,6 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
 
-        /// `ruroco-server` is installed `0o500`, which has no owner-write bit. Applying the mode at
-        /// creation must not stop us writing through the descriptor we just opened.
         #[test]
         fn test_write_atomic_with_mode_without_owner_write() {
             use std::os::unix::fs::PermissionsExt;

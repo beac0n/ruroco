@@ -28,8 +28,6 @@ pub struct Server {
     pub(super) config: ConfigServer,
     crypto_handlers: HashMap<[u8; KEY_ID_SIZE], CryptoHandler>,
     socket: UdpSocket,
-    /// One byte larger than a packet: `recv_from` truncates to the buffer and reports what it
-    /// copied, so a buffer of exactly `MSG_SIZE` makes every oversized datagram look valid.
     client_recv_data: [u8; MSG_SIZE + 1],
     pub(super) socket_path: PathBuf,
     pub(super) blocklist: Blocklist,
@@ -372,7 +370,6 @@ mod tests {
         encoded
     }
 
-    /// Place a packet in the recv buffer, which is deliberately one byte larger than a packet.
     fn load_recv_buffer(server: &mut Server, packet: &[u8; MSG_SIZE]) {
         server.client_recv_data = [0u8; MSG_SIZE + 1];
         server.client_recv_data[..MSG_SIZE].copy_from_slice(packet);

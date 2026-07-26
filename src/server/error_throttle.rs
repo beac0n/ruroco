@@ -49,10 +49,6 @@ mod tests {
     use super::{ErrorThrottle, LOG_INTERVAL};
     use std::time::Instant;
 
-    /// `fail2ban/filter.d/ruroco.conf` has to match this suffix, because under a sustained flood
-    /// every surfaced line carries it and the plain form appears at most once. Changing the wording
-    /// without updating that file silently caps fail2ban at one hit per burst, so `maxretry` is
-    /// never reached.
     #[test]
     fn test_suppressed_suffix_shape_matches_the_fail2ban_filter() {
         assert_eq!(ErrorThrottle::suppressed_suffix(37), " (37 more suppressed in the last 5s)");

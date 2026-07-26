@@ -24,14 +24,12 @@ fn is_ipv6_rejected(v6: Ipv6Addr) -> bool {
         || embedded_ipv4(v6).is_some_and(is_ipv4_rejected)
 }
 
-/// Deprecated IPv4-compatible IPv6 (`::/96`), RFC 4291 §2.5.5.1. Distinct from IPv4-*mapped*
-/// (`::ffff:0:0/96`), which `common::normalize_ip` has already collapsed to a `V4` by this point.
+/// Deprecated IPv4-compatible IPv6 (`::/96`), RFC 4291 §2.5.5.1.
 fn is_ipv6_ipv4_compatible(v6: Ipv6Addr) -> bool {
     v6.segments()[..6].iter().all(|&s| s == 0)
 }
 
-/// The IPv4 address carried inside a transition address: 6to4 (`2002::/16`, RFC 3056) and Teredo
-/// (`2001:0::/32`, RFC 4380, whose client address is stored bit-inverted).
+/// 6to4 (`2002::/16`, RFC 3056) and Teredo (`2001:0::/32`, RFC 4380, client address inverted).
 fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     match v6.segments() {
         [0x2002, hi, lo, ..] => Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo))),
@@ -50,8 +48,6 @@ fn is_ipv6_documentation(v6: Ipv6Addr) -> bool {
     segments[0] == 0x2001 && segments[1] == 0x0db8
 }
 
-/// Self-contained: also used for addresses extracted from inside an IPv6 transition address, which
-/// never pass through `is_routable`'s generic unspecified/loopback/multicast checks.
 fn is_ipv4_rejected(v4: Ipv4Addr) -> bool {
     v4.is_unspecified()
         || v4.is_loopback()

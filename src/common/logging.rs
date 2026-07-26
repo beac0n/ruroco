@@ -77,9 +77,6 @@ mod tests {
         assert_eq!(colorize("INFO", "32", false), "INFO");
     }
 
-    /// `fail2ban/filter.d/ruroco.conf` matches this timestamp shape literally. Changing the format
-    /// here without updating that file silently stops fail2ban banning anything, which is exactly
-    /// how the millisecond fraction broke it once already: nothing failed, it just stopped working.
     #[test]
     fn test_get_date_time_shape_matches_the_fail2ban_filter() {
         let formatted = super::get_date_time();

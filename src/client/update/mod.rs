@@ -15,8 +15,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Per socket read/write, not for the whole transfer, so a slow but progressing download of a
-/// multi-MB release binary is fine while a stalled connection gives up.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) fn http_agent() -> ureq::Agent {
@@ -32,8 +30,6 @@ fn build_http_agent(connect: Duration, io: Duration) -> ureq::Agent {
         .build()
 }
 
-/// One target `swap_all` has attempted, and what rolling it back requires. `existed_before` is
-/// sampled before the swap, since it cannot be recovered afterwards.
 struct Applied {
     name: &'static str,
     owner: Option<&'static str>,

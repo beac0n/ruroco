@@ -56,8 +56,6 @@ fn create_readonly_dir(parent: &Path) -> PathBuf {
     dir
 }
 
-/// Spawns a local server that accepts a connection and then never answers, so a client without a
-/// read timeout would wait on it forever.
 fn serve_nothing() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

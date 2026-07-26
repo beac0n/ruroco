@@ -30,6 +30,11 @@ binary builds with `--no-default-features` plus its own feature (`with-client`/`
   `SECURITY.md`), where they stay readable and don't bloat the code. A single short line is the
   ceiling, and only where the code is genuinely surprising. This applies to new code and to code you
   touch: if you feel the urge to explain a fn, write it in the `CLAUDE.md` of that directory.
+  **Applies to test fns too** - a test's name is its documentation; if the *why* needs saying, it
+  goes in the `CLAUDE.md`. The recurring failure mode is explaining a fix in a doc comment while
+  writing it, so: after finishing a change, re-read your own diff for `///` you added and move them.
+  Exceptions, both because the text is program output rather than a comment: clap `#[arg]`/command
+  doc comments (they become `--help`) and doc comments on `config.toml`-backed struct fields.
 - Max line width 100, 4-space indent (`rustfmt.toml`). All clippy warnings are errors.
 - Logging: `info()`/`debug()`/`error()` from `src/common/logging.rs` (custom logger). All take
   `impl Display`: `info(format!(...))` or `info("literal")`, never `&format!(...)`. `debug()` only

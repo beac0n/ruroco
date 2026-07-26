@@ -43,8 +43,6 @@ impl Sender {
         })
     }
 
-    /// `--ip` names the source address the server must see this knock come from, so addresses that
-    /// can never *be* a source are rejected here rather than silently doing nothing useful.
     fn validate_src_ip(ip: IpAddr) -> anyhow::Result<IpAddr> {
         if ip.is_unspecified() {
             bail!(
@@ -101,9 +99,6 @@ impl Sender {
     /// hostname resolving to both an IPv4 and an IPv6 address should still reach the server over
     /// whichever address family actually works, rather than giving up on IPv6 just because IPv4
     /// failed first. Only fails if every destination did.
-    ///
-    /// The counter is advanced once for the whole knock, not per destination, so every datagram
-    /// carries the same one and the server executes at most one of them.
     fn send_to_destinations(&mut self, destination_addrs: &[SocketAddr]) -> anyhow::Result<()> {
         self.counter.inc()?;
         let mut failures = Vec::new();
@@ -360,10 +355,6 @@ mod tests {
         assert!(result.is_ok(), "one working destination must be enough: {result:?}");
     }
 
-    /// A dual-stack host resolves to both an A and an AAAA record and we send to both, so the two
-    /// datagrams must carry the *same* counter: the server accepts whichever arrives first and
-    /// rejects the other as a replay, running the command exactly once. With a per-destination
-    /// counter the second packet is strictly newer and the command runs twice.
     #[test]
     fn test_all_destinations_share_one_counter() {
         let conf_dir = set_test_conf_dir();
@@ -386,7 +377,6 @@ mod tests {
         assert_eq!(counter_of(&key, &first), counter_of(&key, &second));
     }
 
-    /// Receive one packet and decrypt it back to its counter.
     fn counter_of(key: &str, socket: &std::net::UdpSocket) -> u128 {
         use crate::common::client_data::ClientData;
         use crate::common::data_parser::DataParser;

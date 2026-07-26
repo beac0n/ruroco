@@ -96,9 +96,6 @@ impl Updater {
         Ok(())
     }
 
-    /// Undo `save_bin` for `bin_name`. `existed_before` must be sampled *before* `save_bin` ran:
-    /// whether the target predates this update cannot be inferred from the presence of a backup,
-    /// and guessing wrong deletes a working binary that was never touched.
     pub(super) fn rollback_bin(
         &self,
         bin_name: &str,
@@ -128,10 +125,6 @@ impl Updater {
         Ok(())
     }
 
-    /// Snapshot the current binary to a `.old` sibling, atomically: a half-written backup must
-    /// never exist, or a later rollback would restore a truncated binary over an intact one. Any
-    /// backup left by a crashed earlier update is dropped first, so the presence of a `.old`
-    /// always means "this run made it".
     fn backup_bin(target: &Path) -> anyhow::Result<()> {
         let backup_path = Self::old_backup_path(target);
         let _ = fs::remove_file(&backup_path);
@@ -146,9 +139,6 @@ impl Updater {
             .with_context(|| format!("Could not back up existing binary to {backup_path:?}"))
     }
 
-    /// Drop the rollback snapshot once every target has swapped successfully. Never fatal: the
-    /// update already succeeded, and a leftover `.old` must not fail it. Leaving them around also
-    /// feeds `rollback_bin` a stale backup on some *later* update.
     pub(super) fn remove_backup(&self, bin_name: &str) {
         let backup_path = Self::old_backup_path(&self.bin_path.join(bin_name));
         match fs::remove_file(&backup_path) {

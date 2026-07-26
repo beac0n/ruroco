@@ -23,8 +23,6 @@ impl ConfigServer {
         resolve_path(self.state_dir()).join("server.lock")
     }
 
-    /// Where the server's mutable state lives: `blocklist_dir` when set, else `config_dir`.
-    /// `config_dir` is read-only under the shipped unit, so nothing writable may assume it.
     fn state_dir(&self) -> &PathBuf {
         self.blocklist_dir.as_ref().unwrap_or(&self.config_dir)
     }
