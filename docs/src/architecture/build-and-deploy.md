@@ -58,7 +58,7 @@ The `Makefile` is the source of truth for commands. The ones you use most:
 | `make gen_signing_key` | generate the Ed25519 release signing keypair (one-time) |
 | `make install_client` | build release, copy client binaries into `~/.local/bin` |
 | `make install_server` | also copy server binaries to `/usr/local/bin`, then run the wizard |
-| `make test_end_to_end` | full systemd + sudo end-to-end test (see `scripts/test_end_to_end.sh`) |
+| `make test_end_to_end` | end-to-end test against a server in a QEMU VM (see `scripts/test_end_to_end.sh`) |
 
 The release profile (`Cargo.toml`) is tuned for small, self-contained binaries: `opt-level = "z"`,
 `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`.
@@ -156,7 +156,8 @@ rather than a file (see [Android integration](../ui/android.md)).
 - **Unit tests**: inline `#[cfg(test)]` modules next to the code.
 - **Integration tests** (`tests/integration_test.rs`): spin a real commander thread and a server,
   send an actual packet, and assert the configured command runs and that replays are rejected.
-- **End-to-end** (`scripts/test_end_to_end.sh`): exercises the real systemd units with sudo.
+- **End-to-end** (`scripts/test_end_to_end.sh`): sends real packets from the host's client to a
+  throwaway Debian VM running the shipped systemd units. Needs `qemu`, `genisoimage` and `ssh`, no root.
 
 Tests isolate state with `tempfile::tempdir()` and `RUROCO_CONF_DIR`; tests that hit a real network
 service (DNS resolution, the GitHub releases API) are gated behind `TEST_ONLINE`. See the per-module

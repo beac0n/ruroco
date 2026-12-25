@@ -55,7 +55,7 @@ binary builds with `--no-default-features` plus its own feature (`with-client`/`
 
 - Unit tests: inline `#[cfg(test)]` modules (some moved to a sibling `<mod>_tests.rs` via `#[path]`
   when the inline module got large). Integration: `tests/integration_test.rs`.
-  E2E: `scripts/test_end_to_end.sh` (systemd, sudo).
+  E2E: `scripts/test_end_to_end.sh` (host client against a server in a QEMU VM, no sudo).
 - Run tests via `make test` (nextest, process-per-test). Many tests mutate process-global env vars
   (`RUROCO_CONF_DIR`, `LISTEN_PID`, ...); plain `cargo test`'s in-process thread-per-test racing
   will flake on those. Integration tests additionally require the `testing` feature.

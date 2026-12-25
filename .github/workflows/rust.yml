@@ -97,6 +97,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Install QEMU and allow KVM access
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils genisoimage
+          sudo chmod 666 /dev/kvm || true
       - name: Run tests end to end
         run: make test_end_to_end
 

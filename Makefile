@@ -104,7 +104,7 @@ install_server: install_client
 	sudo cp ./target/x86_64-unknown-linux-gnu/release/commander /usr/local/bin/ruroco-commander
 	sudo ruroco-client wizard
 
-# e2e runs the actual binaries (under systemd, against host OpenSSL), so the crypto-linking ones
+# e2e runs the actual binaries (the server side under systemd in a VM), so the crypto-linking ones
 # must vendor OpenSSL >= 3.2 for AES-256-GCM-SIV - the host's system OpenSSL (e.g. 3.0.2 on Ubuntu
 # 22.04) is too old. Debug profile is kept for fast compiles; only with-vendored-openssl is added.
 # The commander links no OpenSSL (with-commander), so it does not need with-vendored-openssl at all.
@@ -113,16 +113,6 @@ build_end_to_end:
 	cargo build --color=always --package ruroco --no-default-features --features with-vendored-openssl,with-server --bin server --target x86_64-unknown-linux-gnu
 	cargo build --color=always --package ruroco --no-default-features --features with-commander --bin commander --target x86_64-unknown-linux-gnu
 
-test_end_to_end: clean_test_end_to_end build_end_to_end
+# Runs the server in a throwaway QEMU VM; needs qemu, genisoimage and ssh, but no root.
+test_end_to_end: build_end_to_end
 	./scripts/test_end_to_end.sh
-	$(MAKE) clean_test_end_to_end
-
-clean_test_end_to_end:
-	sudo systemctl stop ruroco-commander.service || true
-	sudo systemctl stop ruroco.service || true
-	sudo systemctl daemon-reload || true
-
-	sudo rm -rf /opt/ruroco_test
-	sudo rm -rf /etc/ruroco
-	sudo rm -f /run/systemd/system/ruroco-commander.service /run/systemd/system/ruroco.service /run/systemd/system/ruroco.socket
-	rm -f ~/.config/ruroco/counter
