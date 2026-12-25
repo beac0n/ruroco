@@ -4,34 +4,50 @@
 
 # ruroco - Run Remote Command
 
-ruroco is a tool that lets you execute commands on a server by sending UDP packets.
+**Let a smart TV, an internet radio or a friend's computer reach your own server, and keep the port closed for the rest
+of the internet.**
 
-It triggers a pre-configured **action** on the server (open a firewall rule, restart a service, run a
-script) — it is **not** a tunnel or a VPN. There is no session, no connection, and no traffic carried: the
-client fires a single stateless packet and the server runs a whitelisted command. In other words, ruroco
-grants a *capability to act* without granting *network access*. See
-[ruroco vs WireGuard / VPN](#ruroco-vs-wireguard--vpn) for when that matters and when a plain VPN is the
-better choice.
+You host a media or music server in the cloud. Your notebook and phone can reach it through a VPN like
+[WireGuard](https://www.wireguard.com/), but that does not work everywhere:
 
-the tool consist of 4 binaries:
+- your smart TV and your radio **can not** run a VPN client
+- you are at a party at a friend's house and the music runs on their computer. You **do not want to** install WireGuard
+  there and leave a key behind, just for one evening
 
-- `ruroco-client`: runs on your notebook/computer and sends the UDP packets
-- `ruroco-client-ui`: presents most of the functionality of `ruroco-client` in an easier to use user interface.
-- `ruroco-server`: receives the UDP packets and makes sure that they are valid
-- `ruroco-commander`: runs the command encoded by the data of the UDP packet if it's valid
+So you would have to open the port to the whole world.
 
-The commands are configured on the server side, so the client does not define what is going to be executed, it only
-picks from existing commands.
+With ruroco the port stays closed. You tap a button on your phone, the phone sends one encrypted UDP packet, and your
+server opens the port for that device or the network you are in only. When you are done, you close it again.
+
+```text
+  your home, or a friend's                               your server
+┌──────────────────────┐                              ┌────────────────────────────┐
+│ phone (ruroco app) ──┼── 1. "open_media" (UDP) ────►│ ruroco                     │
+│                      │                              │   2. opens the firewall    │
+│                      │                              │      for the given IP      │
+│ TV, radio, computer ─┼── 3. normal connection ─────►│ media server, music server │
+└──────────────────────┘                              └────────────────────────────┘
+```
+
+Nothing has to be installed on the TV, the radio or the computer, and the ruroco server never answers, so a port scan
+does not find it.
 
 ## Table of Contents
 
+- [What gets opened: IPv6 or IPv4](#what-gets-opened-ipv6-or-ipv4)
+- [Examples](#examples)
+  - [Smart TV and media server](#smart-tv-and-media-server)
+  - [Internet radio and music server](#internet-radio-and-music-server)
+  - [Party at a friend's house](#party-at-a-friends-house)
+  - [Other commands](#other-commands)
+- [What ruroco protects against, and what not](#what-ruroco-protects-against-and-what-not)
+- [ruroco or WireGuard?](#ruroco-or-wireguard)
 - [Installation](#installation)
+  - [Server](#server)
   - [Client](#client)
   - [Client UI](#client-ui)
-  - [Server](#server)
   - [Android](#android)
-  - [Upgrading from 0.14.x](#upgrading-from-014x)
-- [Security](#security)
+- [Server config](#server-config)
 - [Client UI usage](#client-ui-usage)
 - [Client usage](#client-usage)
   - [gen](#gen)
@@ -41,27 +57,222 @@ picks from existing commands.
   - [wizard](#wizard)
 - [Server usage](#server-usage)
 - [Commander usage](#commander-usage)
-- [Server config](#server-config)
-- [Use cases](#use-cases)
-  - [Triggering an action](#triggering-an-action)
-  - [Single packet authorization (SPA)](#single-packet-authorization-spa)
-  - [Enabling webservice](#enabling-webservice)
-- [ruroco vs WireGuard / VPN](#ruroco-vs-wireguard--vpn)
+- [Upgrading from 0.14.x](#upgrading-from-014x)
 - [Troubleshooting](#troubleshooting)
 - [Architecture](#architecture)
 
-## Installation
+## What gets opened: IPv6 or IPv4
 
-Download binaries from the [releases page](https://github.com/beac0n/ruroco/releases) or build them yourself by running
+The firewall only sees IP addresses. Which devices get in depends on the protocol your TV or radio uses to connect:
+
+|                    | IPv6                                                | IPv4                                           |
+|--------------------|-----------------------------------------------------|------------------------------------------------|
+| Address you open   | the address of the TV or radio                      | the public address of the router               |
+| Who gets in        | **only that device**                                | **every device behind the router** (NAT)       |
+| Where to find it   | network settings of the device, or your router      | `curl -s4 https://api.ipify.org` in that network |
+| `send` options     | `--permissive --ip <address of the device>`         | `-4 --ip <public address>`                     |
+| You can send from  | anywhere                                            | the network of the device                      |
+
+Use IPv6 if you can, because it lets in a single device. Things to know:
+
+- **IPv6 addresses can change**, for example when your provider assigns a new prefix or the device uses temporary
+  addresses. If the device can not connect anymore, compare its address with the one you opened.
+- **IPv4 is not always yours alone.** With DS-Lite or carrier-grade NAT your provider shares one public IPv4 address
+  between several customers. In a hotel or a public Wi-Fi you share it with everyone there. They all get in too.
+- **The device has to use the protocol you opened.** If your server has both an IPv4 and an IPv6 address, the device
+  picks one. Open both, or give the media server a host name with only one of them.
+
+- **Turn off a VPN that routes all your traffic** before you send with `-4 --ip "$(curl ...)"`. Otherwise you open the
+  port for the address of the VPN instead of the network you are in.
+
+## Examples
+
+The examples use `ufw` on the server. Block the ports of your services by default, and allow the UDP port ruroco listens
+on:
 
 ```shell
-make release
+sudo ufw default deny incoming
+sudo ufw allow 80/udp
 ```
 
-you can find the binaries in `target/release/client`, `target/release/client_ui`, `target/release/server` and
-`target/release/commander`
+If you manage the server via SSH, allow that as well before you enable `ufw`. Ports published by Docker bypass `ufw`, so
+bind such a container to `127.0.0.1` and put a reverse proxy in front of it.
+
+### Smart TV and media server
+
+Define the commands on the server. `$RUROCO_IP` is the address to open the port for:
+
+```toml
+# /etc/ruroco/commands.toml
+[commands]
+open_media = "ufw allow from $RUROCO_IP proto tcp to any port 8443"
+close_media = "ufw delete allow from $RUROCO_IP proto tcp to any port 8443"
+```
+
+Open the port for the **IPv6 address of the TV** (replace the example address):
+
+```shell
+ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command open_media \
+  --permissive --ip 2001:db8::50
+```
+
+Or open it for **everything behind your home router**, using IPv4. Send this from your home network:
+
+```shell
+ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command open_media \
+  -4 --ip "$(curl -s4 https://api.ipify.org)"
+```
+
+Now start the app on the TV. Send `close_media` with the same options when you are done. A stream that is already
+running usually continues until it ends, because `ufw` keeps established connections.
+
+In the app you create `open_media` and `close_media` once and then only tap them. The address is stored with the
+command, so update it when it changes.
+
+### Internet radio and music server
+
+A radio works the same way. Give it its own commands, so that it does not get access to anything else:
+
+```toml
+# /etc/ruroco/commands.toml
+[commands]
+open_music = "ufw allow from $RUROCO_IP proto tcp to any port 8000"
+close_music = "ufw delete allow from $RUROCO_IP proto tcp to any port 8000"
+```
+
+```shell
+ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command open_music \
+  --permissive --ip 2001:db8::60
+```
+
+Many radios only support plain HTTP. Then others on the network path can read what is transferred, including a password
+in the URL, so do not use one there that you use elsewhere.
+
+### Party at a friend's house
+
+The music runs on your friend's computer and should come from your server. Connect your phone or notebook to their
+Wi-Fi and open the port for the network you are in, with the `open_music` command from above:
+
+```shell
+curl -s4 https://api.ipify.org # remember this address, you need it to close the port
+ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command open_music \
+  -4 --ip "$(curl -s4 https://api.ipify.org)"
+```
+
+Your friend opens the music server in the browser, without installing or configuring anything. Everyone in their network
+can reach it until you close the port. If you forgot to do that before leaving, do it from anywhere with the address
+from above:
+
+```shell
+ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command close_music \
+  --permissive --ip 203.0.113.7
+```
+
+The same works for a hotel room, a holiday home or a computer at work, but see the notes on shared
+[IPv4 addresses](#what-gets-opened-ipv6-or-ipv4).
+
+### Other commands
+
+A command can be anything the server is able to run, such as restarting a service or starting a backup:
+
+```toml
+# /etc/ruroco/commands.toml
+[commands]
+restart_media = "systemctl restart my-media-server"
+backup = { cmd = "/usr/local/bin/backup.sh", timeout_sec = 600 }
+```
+
+The client only sends the name of a command. What it does is defined on the server and can not be changed by the client.
+
+## What ruroco protects against, and what not
+
+- **Port scans and attacks from the internet:** your services are not reachable until you open them. The ruroco server
+  does not answer, not even to invalid packets.
+- **Forged packets:** packets are encrypted and authenticated with AES-256-GCM-SIV and a shared key. Without the key
+  nobody can create a valid one.
+- **Repeated packets:** the server accepts each packet only once.
+- **A hacked ruroco server process:** it runs without privileges. A separate process, which is not reachable from the
+  network, runs the commands and only accepts those defined in a file that only root can read.
+
+What it does **not** do:
+
+- **It does not replace a login.** It opens a port for an IP address, not for a person. Keep the password of your media
+  server, and use HTTPS where the device supports it.
+- **It does not encrypt the connection of the TV or radio.** It is not a tunnel.
+- **It does not authenticate the sender's address if you leave out `--ip`.** Then `$RUROCO_IP` is the address the packet
+  came from. Someone who captures your packet and keeps it from being processed can send it from their own address and
+  gets the port opened for themselves. With `--ip` the address is part of the encrypted packet.
+- **It does not protect a stolen key.** Whoever has the key can open the port for any public address.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and for how to rotate and revoke keys.
+
+## ruroco or WireGuard?
+
+**For your own devices that can run WireGuard, use WireGuard.** It is far better audited, also does not answer to
+strangers, encrypts all traffic and ties access to a key instead of an IP address.
+
+ruroco is for the cases where you can not or do not want to hand out a WireGuard key and config:
+
+- **The device has no VPN client**, like TVs, radios, consoles, streaming sticks and other IoT devices.
+- **The device is not yours**, like the computer of a friend. With WireGuard you would have to install it, create a key
+  and config for that computer, and remove it again on your server. With ruroco nothing is installed and no key leaves
+  your phone.
+- **It is only for a short time.** You open one port for the network you are in and close it when you leave.
+
+ruroco also gives access to less: only the ports your command opens, while a WireGuard peer can reach everything you
+route and allow through the tunnel.
+
+Both work well side by side: WireGuard for your phone and notebook, ruroco for everything else.
+
+A router that connects your whole home network through WireGuard also solves this, if yours supports it.
+
+Do not put ruroco in front of WireGuard. WireGuard is already silent, so you would only add another program that has to
+handle packets from the internet.
+
+## Installation
+
+You need the server part on the machine that hosts your services, and a client on your phone or computer. Download
+binaries from the [releases page](https://github.com/beac0n/ruroco/releases) or build them yourself with
+`make release`. The Linux binaries are then in `target/x86_64-unknown-linux-gnu/release/`.
+
+### Server
+
+#### Pre-built
+
+```shell
+mkdir -p ~/.local/bin
+curl -Ls "$(curl -s https://api.github.com/repos/beac0n/ruroco/releases/latest | grep -oE 'https://[^"]*/client-v[0-9]+\.[0-9]+\.[0-9]+-x86_64-linux')" -o ~/.local/bin/ruroco-client
+chmod +x ~/.local/bin/ruroco-client
+~/.local/bin/ruroco-client update --force
+sudo ~/.local/bin/ruroco-client wizard
+```
+
+The wizard installs the server binaries, the systemd services and example configs. It does not start the server until
+there is a key. Continue with [Server config](#server-config).
+
+#### Arch Linux (AUR)
+
+```shell
+yay -S ruroco-server
+```
+
+#### Self-build
+
+`make install_server` builds the project, copies the client to `~/.local/bin/` and the server binaries to
+`/usr/local/bin/`, and runs the wizard.
 
 ### Client
+
+#### Pre-built
+
+```shell
+mkdir -p ~/.local/bin
+curl -Ls "$(curl -s https://api.github.com/repos/beac0n/ruroco/releases/latest | grep -oE 'https://[^"]*/client-v[0-9]+\.[0-9]+\.[0-9]+-x86_64-linux')" -o ~/.local/bin/ruroco-client
+chmod +x ~/.local/bin/ruroco-client
+~/.local/bin/ruroco-client update --force
+```
+
+This also installs the client UI as `~/.local/bin/ruroco-client-ui`.
 
 #### Arch Linux (AUR)
 
@@ -71,67 +282,208 @@ yay -S ruroco-client
 
 #### Self-build
 
-See make goal `install_client`. This builds the project and copies the client binary to `/usr/local/bin/ruroco-client`
-
-#### Pre-build
-
-Run the following script
-
-```shell
-curl -Ls "$(curl -s https://api.github.com/repos/beac0n/ruroco/releases/latest | grep -oE 'https://[^"]*/client-v[0-9]+\.[0-9]+\.[0-9]+-x86_64-linux')" -o ~/.local/bin/ruroco-client 
-chmod +x ~/.local/bin/ruroco-client
-~/.local/bin/ruroco-client update --force
-```
+`make install_client` builds the project and copies `ruroco-client` and `ruroco-client-ui` to `~/.local/bin/`.
 
 ### Client UI
 
-#### Arch Linux (AUR)
+Included in the pre-built client and in `make install_client`. On Arch Linux it is a separate package:
 
 ```shell
 yay -S ruroco-client-ui
 ```
 
-### Server
-
-#### Arch Linux (AUR)
-
-```shell
-yay -S ruroco-server
-```
-
-After installing, generate a shared key, place it in `/etc/ruroco/`, and edit `/etc/ruroco/config.toml`.
-
-#### Self-build
-
-See make goal `install_server`, which
-
-- Builds the project
-- Copies the client binary to `~/.local/bin/`
-- Copies the server binaries to `/usr/local/bin/`
-- Runs `ruroco-client wizard`
-- After running the make goal, you have to
-    - generate a shared `.key` file and copy it to the right place
-    - setup the `config.toml`
-    - start the server with `systemctl start ruroco.service`. The wizard deliberately leaves it stopped until a
-      `.key` exists, since a keyless server exits at startup and `Restart=always` would crash-loop it into systemd's
-      start limit
-
-#### Pre-build
-
-Run the following script
-
-```shell
-curl -Ls "$(curl -s https://api.github.com/repos/beac0n/ruroco/releases/latest | grep -oE 'https://[^"]*/client-v[0-9]+\.[0-9]+\.[0-9]+-x86_64-linux')" -o ~/.local/bin/ruroco-client 
-chmod +x ~/.local/bin/ruroco-client
-~/.local/bin/ruroco-client update --force
-sudo ~/.local/bin/ruroco-client wizard
-```
-
 ### Android
 
-See `nix/android.nix`, `scripts/dev_ui_android.sh` and `scripts/release_android.sh`
+Install the `.apk` file from the [releases page](https://github.com/beac0n/ruroco/releases). To build it yourself, run
+`make release_android`, see `nix/android.nix` and `scripts/release_android.sh`.
 
-### Upgrading from 0.14.x
+## Server config
+
+1. create a key on the client. Use a separate key for every client:
+
+   ```shell
+   mkdir -p ~/.config/ruroco
+   (umask 077 && ruroco-client gen > ~/.config/ruroco/user.key)
+   ```
+
+2. copy it to `/etc/ruroco/user.key` on the server. The server loads every `*.key` file there and has to be able to read
+   them, otherwise it does not start:
+
+   ```shell
+   sudo chown root:ruroco /etc/ruroco/user.key
+   sudo chmod 640 /etc/ruroco/user.key
+   ```
+
+3. set `ips` in `/etc/ruroco/config.toml` to the public IPv4 and IPv6 addresses of your server, see
+   [config.toml](config/config.toml) for all options. Owner and mode are the same as for the key
+4. add your commands to `/etc/ruroco/commands.toml`, see [commands.toml](config/commands.toml). It must belong to root
+   and have mode `0600`, so that the server process, which is reachable from the internet, cannot read it
+5. restart the services
+
+   ```shell
+   sudo systemctl restart ruroco-commander.service ruroco.service
+   ```
+
+6. send a command from the client and look at the log on the server
+
+   ```shell
+   journalctl -u ruroco.service -u ruroco-commander.service -f
+   ```
+
+The commander does not run commands for private addresses like `192.168.0.10`, unless you set
+`allow_non_routable_ips = true` in `config.toml`. You only need that if the server is in the same network as the client.
+
+## Client UI usage
+
+```shell
+ruroco-client-ui
+```
+
+The Android app has the same UI. Enter the key or generate a new one, then create your commands with the address of your
+server, the command name and the IP to open the port for. For the IPv6 address of a TV or radio, also tick "source IP
+doesn't have to match provided IP".
+
+## Client usage
+
+```text
+Usage: ruroco-client <COMMAND>
+
+Commands:
+  gen     Generate a shared AES key (base64 with embedded key id)
+  send    Send a command to a specific address
+  update  Update the client binary
+  wizard  Run the wizard to set up the server side
+  reseed  Reseed the replay-protection counter to the current timestamp
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+```
+
+### gen
+
+Creates a shared key. The output contains the key and its id, encoded as base64.
+
+```text
+Generate a shared AES key (base64 with embedded key id)
+
+Usage: ruroco-client gen
+
+Options:
+  -h, --help  Print help
+```
+
+### send
+
+```text
+Send a command to a specific address
+
+Usage: ruroco-client send [OPTIONS] --address <ADDRESS> --key-file <KEY_FILE>
+
+Options:
+  -a, --address <ADDRESS>              Address to send the command to
+  -k, --key-file <KEY_FILE>            Path to a file containing the base64 key with id (output of `ruroco-client gen` or the UI). The key itself is never accepted directly (CLI arg or otherwise): that would leak it via `ps`, shell history, or in-memory copies outliving their need
+  -c, --command <COMMAND>              Command to send [default: default]
+  -e, --permissive                     Allow permissive IP validation - source IP does not have to match provided IP
+  -i, --ip <IP>                        Optional IP address from which the command was sent. Must be a single IPv4 or IPv6 address (no CIDR/prefix notation - the wire format has no room for a prefix length), and not an unspecified (0.0.0.0, ::) or multicast address, since neither can be a source. To use your current IPv6 address automatically, use -6ei $(curl -s6 https://api64.ipify.org)
+  -4, --ipv4                           Connect via IPv4
+  -6, --ipv6                           Connect via IPv6
+  -d, --send-delay-ms <SEND_DELAY_MS>  Delay in milliseconds between sending to multiple destinations (IPv4 + IPv6) [default: 50]
+  -h, --help                           Print help
+```
+
+- `--ip` alone: the server rejects the packet unless it comes from exactly this address
+- `--ip` with `--permissive`: the server uses the address without comparing it. Use this to open a port for another
+  device
+- no `--ip`: the server uses the address the packet came from, see
+  [What ruroco protects against, and what not](#what-ruroco-protects-against-and-what-not)
+
+The key is always read from a file, so that it does not show up in `ps` or your shell history. If you store it in a
+keyring, write it to a temporary file first:
+
+```shell
+secret-tool store --label="ruroco" token ruroco
+(umask 077 && secret-tool lookup token ruroco > "/run/user/$(id -u)/ruroco.key")
+ruroco-client send -a host.domain:80 -k "/run/user/$(id -u)/ruroco.key" -c open_media
+```
+
+### update
+
+```text
+Update the client binary
+
+Usage: ruroco-client update [OPTIONS]
+
+Options:
+  -f, --force                Force update
+  -v, --version <VERSION>    Version
+  -b, --bin-path <BIN_PATH>  Path where binaries are saved
+  -s, --server               Update for server side
+  -h, --help                 Print help
+```
+
+Without `--version` it installs the latest release. Every downloaded binary is verified with an Ed25519 signature before
+it is written to disk. If the signature is missing or wrong, the update aborts and the existing binaries stay untouched.
+Releases before `v0.14.0` are not signed and can not be installed this way.
+
+### reseed
+
+```text
+Reseed the replay-protection counter to the current timestamp
+
+Usage: ruroco-client reseed
+
+Options:
+  -h, --help  Print help
+```
+
+Use this if the counter file is lost or corrupted, or if the server rejects your packets because of an old counter. In
+the UI it is the **Reseed Counter** button on the dashboard.
+
+### wizard
+
+Installs or updates the server side. Run it as root. Existing config files are kept.
+
+```text
+Run the wizard to set up the server side
+
+Usage: ruroco-client wizard
+
+Options:
+  -h, --help  Print help
+```
+
+## Server usage
+
+Started by systemd as `ruroco.service`.
+
+```text
+Usage: ruroco-server [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>  [default: /etc/ruroco/config.toml]
+  -h, --help             Print help
+  -V, --version          Print version
+```
+
+## Commander usage
+
+Started by systemd as `ruroco-commander.service`.
+
+```text
+The commander reads two files: the shared `config.toml` and its own `commands.toml`. Both paths are configurable so the command set can be relocated independently of the server config
+
+Usage: ruroco-commander [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>      [default: /etc/ruroco/config.toml]
+      --commands <COMMANDS>  [default: /etc/ruroco/commands.toml]
+  -h, --help                 Print help
+  -V, --version              Print version
+```
+
+## Upgrading from 0.14.x
 
 0.15.0 is not compatible with 0.14.x, see the [changelog](CHANGELOG.md) for all breaking changes. Update the server and
 all clients (including Android) together. Existing keys stay valid.
@@ -168,347 +520,20 @@ On the server:
    sudo systemctl restart ruroco-commander.service ruroco.socket ruroco.service
    ```
 
-## security
+## Troubleshooting
 
-- client sends UDP packet to server, server never responds to it -> **port-scanning** does not help an adversary
-- data sent from client to server is encrypted symmetrically with AES-256-GCM-SIV using a shared key (symmetric is a
-  deliberate trade-off, see [SECURITY.md](SECURITY.md))
-- client only defines command to execute, **commands are saved on server** in a root-only file the network-facing
-  server process cannot read -> client can pick command but not define it
-- run server software in such a way so that it uses **as little operating system rights** as possible
-- **replay protection** by adding every packet that the server received to a blocklist
+### the TV or radio can not connect
 
-See [SECURITY.md](SECURITY.md) for the full threat model: in-scope attacks, accepted risks, key lifecycle
-(generation, rotation, revocation), and the supported-versions table.
+1. check the log of the server: `journalctl -u ruroco.service -u ruroco-commander.service`. If your packet does not show
+   up, check that UDP port 80 is open and that the address in `--address` is correct
+2. check with `sudo ufw status` for which address the port was opened
+3. compare it with the address the device uses, see [What gets opened: IPv6 or IPv4](#what-gets-opened-ipv6-or-ipv4)
 
-## client ui usage
-
-```shell
-ruroco-client-ui
-```
-
-Use the Generate Key action (or `ruroco-client gen`) to produce a base64-encoded shared key. Copy that key into the
-server's `.key` files (see server config) and reuse the same string with `ruroco-client send`. You can save your key
-safely in a password manager or use `secret-tool` to store it in the local keyring, e.g. with
-`secret-tool store --label="ruroco" token ruroco`
-
-## client usage
-
-### commands
-
-```shell
-ruroco-client
-```
-
-```text
-Usage: ruroco-client <COMMAND>
-
-Commands:
-  gen     Generate a shared AES key (base64 with embedded key id)
-  send    Send a command to a specific address
-  update  Update the client binary
-  wizard  Run the wizard to set up the server side
-  reseed  Reseed the replay-protection counter to the current timestamp
-  help    Print this message or the help of the given subcommand(s)
-
-Options:
-  -h, --help     Print help
-  -V, --version  Print version
-
-```
-
-### gen
-
-```shell
-ruroco-client gen
-```
-
-```text
-Generate a shared AES key (base64 with embedded key id)
-
-Usage: ruroco-client gen
-
-Options:
-  -h, --help  Print help
-```
-
-### send
-
-```shell
-ruroco-client send --help
-```
-
-```text
-Send a command to a specific address
-
-Usage: ruroco-client send [OPTIONS] --address <ADDRESS> --key-file <KEY_FILE>
-
-Options:
-  -a, --address <ADDRESS>          Address to send the command to
-  -k, --key-file <KEY_FILE>        Path to a file containing the base64 key with id (output of `ruroco-client gen` or the UI)
-  -c, --command <COMMAND>          Command to send [default: default]
-  -e, --permissive                 Allow permissive IP validation - source IP does not have to match provided IP
-  -i, --ip <IP>                    Optional IP address from which the command was sent. Must be a single IPv4 or IPv6 address (no CIDR/prefix notation - the wire format has no room for a prefix length), and not an unspecified (0.0.0.0, ::) or multicast address, since neither can be a source. To use your current IPv6 address automatically, use -6ei $(curl -s6 https://api64.ipify.org)
-  -4, --ipv4                       Connect via IPv4
-  -6, --ipv6                       Connect via IPv6
-  -d, --send-delay-ms <DELAY_MS>   Delay in milliseconds between sending to multiple destinations (IPv4 + IPv6) [default: 50]
-  -h, --help                       Print help
-```
-
-Pass the path to a file holding the same base64 key string that you placed on the server (never
-the key itself on the command line: that would leak it via `ps` and shell history). Example:
-
-```shell
-secret-tool lookup token ruroco > /run/user/$(id -u)/ruroco.key
-ruroco-client send -a 127.0.0.1:80 -k /run/user/$(id -u)/ruroco.key -c default
-```
-
-### update
-
-```shell
-ruroco-client update --help
-```
-
-```text
-Update the client binary
-
-Usage: ruroco-client update [OPTIONS]
-
-Options:
-  -f, --force                  Force update even if already on the latest version
-  -v, --version <VERSION>      Target version to install (default: latest)
-  -b, --bin-path <BIN_PATH>    Directory where the binary is saved (default: same as current binary)
-  -s, --server                 Update server-side binaries instead of the client
-  -h, --help                   Print help
-```
-
-Every downloaded binary is verified against an Ed25519 signature before it is written to
-disk. The public key is embedded in the client at build time; releases are signed in CI with
-the matching private key. If the `.sig` asset is missing or the signature does not match, the
-update aborts and the existing binary is left untouched. As a result, the client can only
-update to releases that ship signatures (`v0.14.0` and later).
-
-### reseed
-
-```shell
-ruroco-client reseed
-```
-
-Resets the local replay-protection counter to the current nanosecond timestamp. Use this if the counter
-file is lost or corrupted, or after a system clock jump that would cause the server to reject packets.
-
-The UI equivalent is the **Reseed Counter** button on the dashboard.
-
-### wizard
-
-```shell
-ruroco-client wizard --help
-```
-
-```text
-Run the wizard to set up the server side
-
-Usage: ruroco-client wizard [OPTIONS]
-
-Options:
-  -f, --force   Overwrite existing configuration files
-  -h, --help    Print help
-```
-
-## server usage
-
-```shell
-ruroco-server --help
-```
-
-```text
-Usage: ruroco-server [OPTIONS]
-
-Options:
-  -c, --config <CONFIG>  [default: /etc/ruroco/config.toml]
-  -h, --help             Print help
-  -V, --version          Print version
-```
-
-## commander usage
-
-```shell
-ruroco-commander --help
-```
-
-```text
-Usage: ruroco-commander [OPTIONS]
-
-Options:
-  -c, --config <CONFIG>  [default: /etc/ruroco/config.toml]
-  -h, --help             Print help
-  -V, --version          Print version
-```
-
-## server config
-
-1. run `ruroco-client gen > ~/.config/ruroco/user.key` to create a shared base64 key (includes key id)
-2. copy the same `.key` file to the server config dir (default `/etc/ruroco/user.key`); the server loads every `*.key`
-   file there. It must be readable by the user the server runs as, so install it `root:ruroco` with mode `0640`
-   (`chown root:ruroco /etc/ruroco/user.key && chmod 640 /etc/ruroco/user.key`). Leaving it `root:root` `0600` makes
-   the server crash-loop on EACCES.
-3. add server config to `/etc/ruroco/config.toml` -> see [config.toml](config/config.toml). Same ownership as the key
-   (`root:ruroco`, mode `0640`): the commander reads it as root, the server as `ruroco`, and neither needs to write it
-4. add the commands to `/etc/ruroco/commands.toml` -> see [commands.toml](config/commands.toml). This file is read
-   only by the commander (root) and must be installed `root`-owned with mode `0600` so the unprivileged server process
-   cannot read the command set.
-5. call `ruroco-client send` with `-k ~/.config/ruroco/user.key` so client and server share the identical key
-
-# use cases
-
-ruroco's core job is to **trigger a pre-configured action** on the server. The strongest cases are the ones
-where there is no service to connect to at all — only something to *make happen*. The SPA example below
-(opening a port on demand) is the one shape of use case that overlaps with what a VPN can do; for why ruroco
-is still a distinct tool, see [ruroco vs WireGuard / VPN](#ruroco-vs-wireguard--vpn).
-
-## triggering an action
-
-The most VPN-orthogonal use of ruroco is firing a server-side action that has no "service" to reach: deploy,
-restart something, rotate a secret, run a backup. Configure the commands on the server:
-
-```toml
-# /etc/ruroco/commands.toml (root-only, see chapter "server config")
-[commands]
-deploy = "/usr/local/bin/deploy.sh"
-restart_app = "systemctl restart myapp"
-run_backup = "/usr/local/bin/run-backup.sh"
-```
-
-then fire one from anywhere — including a CI runner, a cron job on another host, or a tap in the UI:
-
-```shell
-ruroco-client send --address host.domain:80 --command deploy --key-file ~/.config/ruroco/user.key
-```
-
-There is no tunnel to bring up and no session to maintain: the client sends a single stateless packet and the
-command runs. A VPN cannot do this — it would only connect you so that *you* could then run the command
-yourself. And because the client can only pick from whitelisted command names (it never sees the command
-strings), a compromised client can fire those actions but gains no foothold on your network.
-
-## single packet authorization (SPA)
-
-Any port you expose to the internet attracts brute-force and exploit traffic — and even a well-secured
-service is not 100% safe, see
-https://www.schneier.com/blog/archives/2024/04/xz-utils-backdoor.html or
-https://www.qualys.com/2024/07/01/cve-2024-6387/regresshion.txt
-
-Blocking every port that does not need to be open at all times reduces that attack surface. But blocking a
-port completely makes the service behind it unreachable when you actually do need it.
-
-This is where ruroco comes in: it can open a firewalled port for just a short while — only for the IP that
-asked — and close it again afterwards. A command can reference that IP via the `$RUROCO_IP` environment
-variable, which the commander substitutes before running the command:
-
-```toml
-# /etc/ruroco/commands.toml (root-only, see chapter "server config")
-[commands]
-open_port = "ufw allow from $RUROCO_IP proto tcp to any port 8443"         # open the service for the requesting IP
-close_port = "ufw delete allow from $RUROCO_IP proto tcp to any port 8443" # close it again
-```
-
-With that configured, run the client like this:
-
-```shell
-ruroco-client send --address host.domain:80 --command open_port --key-file ~/.config/ruroco/user.key
-```
-
-If you want to authorize a different address than the one you are sending from (for example your external IP
-when sending from behind NAT, or another host entirely), pass it with `--ip` together with `--permissive`. In
-permissive mode the server does **not** check the supplied IP against the packet's real source: it trusts
-whatever `--ip` you send and uses it for `$RUROCO_IP`. Anyone holding the shared key can therefore authorize
-any routable IP, so guard the key accordingly. (Without `--permissive` the default is strict: if you pass
-`--ip` the server rejects the packet unless it matches the real source, and `$RUROCO_IP` is always the
-verified sender.) Fetch your external address from a service when you need it:
-
-```shell
-ruroco-client send --address host.domain:80 --command open_port --ip $(curl -s https://api64.ipify.org) --key-file ~/.config/ruroco/user.key
-```
-
-The server validates that the client is authorized to run the command using the shared AES key (its id is
-sent with the packet) and then runs the command defined under `open_port`. This gives you on-demand access to
-a port for only the IP that sent the packet. Of course you should still apply the usual hardening to the
-service behind it.
-
-You can define any number of commands you wish, by adding more commands to the configuration file.
-
-## Enabling webservice
-
-You may run a webservice like https://github.com/filebrowser/filebrowser on your server, which you do not want to
-publicly expose. If you use nginx as a reverse proxy, you can use ruroco to enable or disable services:
-
-```toml
-# /etc/ruroco/commands.toml (root-only, see chapter "server config")
-[commands]
-disable_file_browser = "mv /etc/nginx/conf.d/https_file_browser.conf /etc/nginx/conf.d/https_file_browser.conf_disabled && nginx -s reload"
-enable_file_browser = "mv /etc/nginx/conf.d/https_file_browser.conf_disabled /etc/nginx/conf.d/https_file_browser.conf && nginx -s reload"
-```
-
-If you have configured ruroco on server like that and execute the following client side command
-
-```shell
-ruroco-client send --address host.domain:80 --command enable_file_browser --key-file ~/.config/ruroco/user.key
-```
-
-the file browser nginx config will be enabled and nginx reloaded, effectively making the file browser accessible.
-
-# ruroco vs WireGuard / VPN
-
-A reasonable question is: if you can hide every service behind a VPN like
-[WireGuard](https://www.wireguard.com/) and only connect when you need them, why use ruroco at all? For that
-specific use case — *you* hiding *your own* services and reaching them *yourself* — the honest answer is that
-WireGuard alone is the better tool, and ruroco adds little:
-
-- WireGuard is **also silent** to unauthenticated packets: only a valid handshake from a known peer gets a
-  response, so port-scanning it reveals nothing either. The "nothing to scan" property is not unique to
-  ruroco.
-- WireGuard is small, in-kernel, and one of the most heavily audited pieces of crypto networking in
-  existence. A custom UDP daemon has not had that scrutiny.
-- Once you are on the tunnel you reach all your services bidirectionally with no per-service knocking —
-  strictly more convenient.
-
-So if your goal is "private services for myself", reach for WireGuard. ruroco is **not** a VPN and does not
-try to replace one.
-
-## where ruroco is a different tool
-
-ruroco and a VPN answer different questions. **A VPN grants access; ruroco grants a capability.** A VPN peer
-gets a position on your network and bidirectional reach to everything behind the tunnel — and if that client
-is compromised, the attacker inherits that foothold. A ruroco client can only fire whitelisted, pre-defined
-commands and never gets a network position at all; compromise it and the worst case is triggering a
-configured action (e.g. enabling one configured service), not roaming your network.
-
-That distinction is what justifies ruroco in cases a VPN does not cover:
-
-- **Triggering server-side actions, not reaching services.** "Deploy", "restart nginx", "rotate the cert",
-  "run a backup" — there is no service to connect to, only an action to perform. A VPN can only connect you
-  so that you can then do it by hand.
-- **Triggers from clients that cannot or should not hold a tunnel.** A CI runner, a cron job on another host,
-  an IoT device, a phone tap. One stateless UDP packet, no handshake, no session, no client config to
-  provision.
-- **Granting a third party an action without granting them your network.** You might let a partner fire
-  "rebuild the search index" while never giving them VPN access. SPA gives capability without connectivity —
-  least privilege a VPN structurally cannot express.
-
-## a note on "gate the VPN with ruroco"
-
-It is tempting to put ruroco *in front of* WireGuard — keep the WireGuard port firewalled and open it with a
-ruroco knock. We do **not** recommend this as a security win: it places a less-audited UDP packet parser
-(ruroco) in front of a more-audited one (WireGuard) without removing "internet-facing daemon parsing hostile
-packets" — it just swaps which daemon does it. Use ruroco for what only ruroco does (triggering actions), not
-to wrap a VPN that is already silent on its own.
-
-# troubleshooting
-
-## server rejects packets from one client
+### server rejects packets from one client
 
 Each client must have its own unique key. If two clients share the same key, they each maintain an
 independent local counter, but the server tracks only one counter per key. Whichever client sends
-a packet last advances the server's counter - the other client's counter now lags behind, and the
+a packet last advances the server's counter. The other client's counter now lags behind, and the
 server will reject all its future packets as replays.
 
 To fix this:
@@ -528,22 +553,12 @@ This resets the local counter to the current nanosecond timestamp, which will be
 value the server has seen and allows packets to be accepted again. The UI equivalent is the
 **Reseed Counter** button on the dashboard.
 
-# architecture
+## Architecture
 
-## overview
-
-The service consists of three parts:
-
-- `ruroco-client`
-    - binary that is executed on your local host
-- `ruroco-server`
-    - service that runs on a remote host where you wish to execute the commands on
-    - exposed to the internet
-    - has minimal rights to receive and decrypt data and to communicate with the commander
-- `ruroco-commander`
-    - daemon service that runs on the same host as the server
-    - not exposed to the internet
-    - has all the rights it needs to run the commands that are passed to it
+- `ruroco-client` and `ruroco-client-ui` run on your phone or computer and send the packets
+- `ruroco-server` runs on your server and is reachable from the internet. It has minimal rights, and only decrypts and
+  checks packets
+- `ruroco-commander` runs on the same machine as root, is not reachable from the internet, and runs the commands
 
 <!-- created with https://asciiflow.com/#/ -->
 
@@ -561,16 +576,13 @@ The service consists of three parts:
 └────────────────┘ └────────────────┘
 ```
 
-## execution
+When you send a command, this happens:
 
-Whenever a user sends a command via the client, the following steps are executed
-
-1. client concatenates the current timestamp (in nanoseconds) with the command name (e.g. "default"), encrypts data with
-   the private key and sends the encrypted data via UDP to the server
-2. server receives the UDP package (does **not** answer), decrypts it with the public key and validates its content
-3. if the content is valid, the server sends the command name to the commander. If the content is invalid an error
-   message is logged
-4. commander receives the command name and executes the command if the command is defined in the configuration
+1. the client encrypts the hash of the command name, a counter, the address of the server and the optional `--ip` with
+   the shared key and sends them to the server in one 94-byte UDP packet
+2. the server decrypts and checks the packet. It never answers. If something is wrong, it only logs an error
+3. if the packet is valid, the server passes the hash and the IP to the commander over a Unix socket
+4. the commander runs the command with that hash, with `$RUROCO_IP` set, or logs an error if there is none
 
 ```text
      ┌─────────┐            ┌─────────┐              ┌───────────┐              
@@ -619,3 +631,5 @@ Whenever a user sends a command via the client, the following steps are executed
 │         │            │         │                         │                   │
 └─────────┴────────────┴─────────┴─────────────────────────┴───────────────────┘
 ```
+
+More details are in [docs](docs/src/introduction.md).
