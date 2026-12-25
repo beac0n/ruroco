@@ -16,7 +16,7 @@ You host a media or music server in the cloud. Your notebook and phone can reach
 
 So you would have to open the port to the whole world.
 
-With ruroco the port stays closed. You tap a button on your phone, the phone sends one encrypted UDP packet, and your
+With ruroco the port stays closed. You tap a button on your phone, the phone sends an encrypted UDP packet, and your
 server opens the port for that device or the network you are in only. When you are done, you close it again.
 
 ```text
@@ -29,8 +29,8 @@ server opens the port for that device or the network you are in only. When you a
 └──────────────────────┘                              └────────────────────────────┘
 ```
 
-Nothing has to be installed on the TV, the radio or the computer, and the ruroco server never answers, so a port scan
-does not find it.
+Nothing has to be installed on the TV, the radio or the computer. The ruroco server only answers if somebody sends a valid
+packet, which takes your key, so a port scan does not find it.
 
 ## Table of Contents
 
@@ -57,6 +57,7 @@ does not find it.
   - [wizard](#wizard)
 - [Server usage](#server-usage)
 - [Commander usage](#commander-usage)
+- [Upgrading from 0.15.x](#upgrading-from-015x)
 - [Upgrading from 0.14.x](#upgrading-from-014x)
 - [Troubleshooting](#troubleshooting)
 - [Architecture](#architecture)
@@ -69,8 +70,8 @@ The firewall only sees IP addresses. Which devices get in depends on the protoco
 |--------------------|-----------------------------------------------------|------------------------------------------------|
 | Address you open   | the address of the TV or radio                      | the public address of the router               |
 | Who gets in        | **only that device**                                | **every device behind the router** (NAT)       |
-| Where to find it   | network settings of the device, or your router      | `curl -s4 https://api.ipify.org` in that network |
-| `send` options     | `--permissive --ip <address of the device>`         | `-4 --ip <public address>`                     |
+| Where to find it   | network settings of the device, or your router      | not needed, the server sees it                 |
+| `send` options     | `--permissive --ip <address of the device>`         | `-4`                                           |
 | You can send from  | anywhere                                            | the network of the device                      |
 
 Use IPv6 if you can, because it lets in a single device. Things to know:
@@ -82,8 +83,8 @@ Use IPv6 if you can, because it lets in a single device. Things to know:
 - **The device has to use the protocol you opened.** If your server has both an IPv4 and an IPv6 address, the device
   picks one. Open both, or give the media server a host name with only one of them.
 
-- **Turn off a VPN that routes all your traffic** before you send with `-4 --ip "$(curl ...)"`. Otherwise you open the
-  port for the address of the VPN instead of the network you are in.
+- **Turn off a VPN that routes all your traffic** before you send without `--ip`. Otherwise you open the port for the
+  address of the VPN instead of the network you are in. The client shows the address the server sees.
 
 ## Examples
 
@@ -119,15 +120,14 @@ ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key
 Or open it for **everything behind your home router**, using IPv4. Send this from your home network:
 
 ```shell
-ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command open_media \
-  -4 --ip "$(curl -s4 https://api.ipify.org)"
+ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command open_media -4
 ```
 
 Now start the app on the TV. Send `close_media` with the same options when you are done. A stream that is already
 running usually continues until it ends, because `ufw` keeps established connections.
 
-In the app you create `open_media` and `close_media` once and then only tap them. The address is stored with the
-command, so update it when it changes.
+In the app you create `open_media` and `close_media` once and then only tap them. An IPv6 address of the TV is stored
+with the command, so update it when it changes.
 
 ### Internet radio and music server
 
@@ -154,14 +154,12 @@ The music runs on your friend's computer and should come from your server. Conne
 Wi-Fi and open the port for the network you are in, with the `open_music` command from above:
 
 ```shell
-curl -s4 https://api.ipify.org # remember this address, you need it to close the port
-ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command open_music \
-  -4 --ip "$(curl -s4 https://api.ipify.org)"
+ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command open_music -4
 ```
 
 Your friend opens the music server in the browser, without installing or configuring anything. Everyone in their network
-can reach it until you close the port. If you forgot to do that before leaving, do it from anywhere with the address
-from above:
+can reach it until you close the port. If you forgot to do that before leaving, do it from anywhere. The address is
+the one the client showed when you opened the port:
 
 ```shell
 ruroco-client send --address host.domain:80 --key-file ~/.config/ruroco/user.key --command close_music \
@@ -187,10 +185,11 @@ The client only sends the name of a command. What it does is defined on the serv
 ## What ruroco protects against, and what not
 
 - **Port scans and attacks from the internet:** your services are not reachable until you open them. The ruroco server
-  does not answer, not even to invalid packets.
+  does not answer to invalid packets.
 - **Forged packets:** packets are encrypted and authenticated with AES-256-GCM-SIV and a shared key. Without the key
   nobody can create a valid one.
-- **Repeated packets:** the server accepts each packet only once.
+- **Repeated and stolen packets:** the server accepts each packet only once, and asks the sender to prove that they have
+  the key before it runs the command. A captured packet is useless without the key, even if you never reached the server.
 - **A hacked ruroco server process:** it runs without privileges. A separate process, which is not reachable from the
   network, runs the commands and only accepts those defined in a file that only root can read.
 
@@ -199,9 +198,10 @@ What it does **not** do:
 - **It does not replace a login.** It opens a port for an IP address, not for a person. Keep the password of your media
   server, and use HTTPS where the device supports it.
 - **It does not encrypt the connection of the TV or radio.** It is not a tunnel.
-- **It does not authenticate the sender's address if you leave out `--ip`.** Then `$RUROCO_IP` is the address the packet
-  came from. Someone who captures your packet and keeps it from being processed can send it from their own address and
-  gets the port opened for themselves. With `--ip` the address is part of the encrypted packet.
+- **It does not stop somebody who controls your connection while you send,** like a manipulated router or a provider. They
+  can forward all packets through their own address, and the port is opened for that one. The client notices this if it
+  has a public IPv6 address and uses it (`-6`), but not behind an IPv4 router. With `--ip` you decide yourself for which
+  address the port is opened.
 - **It does not protect a stolen key.** Whoever has the key can open the port for any public address.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and for how to rotate and revoke keys.
@@ -382,22 +382,29 @@ Send a command to a specific address
 Usage: ruroco-client send [OPTIONS] --address <ADDRESS> --key-file <KEY_FILE>
 
 Options:
-  -a, --address <ADDRESS>              Address to send the command to
-  -k, --key-file <KEY_FILE>            Path to a file containing the base64 key with id (output of `ruroco-client gen` or the UI). The key itself is never accepted directly (CLI arg or otherwise): that would leak it via `ps`, shell history, or in-memory copies outliving their need
-  -c, --command <COMMAND>              Command to send [default: default]
-  -e, --permissive                     Allow permissive IP validation - source IP does not have to match provided IP
-  -i, --ip <IP>                        Optional IP address from which the command was sent. Must be a single IPv4 or IPv6 address (no CIDR/prefix notation - the wire format has no room for a prefix length), and not an unspecified (0.0.0.0, ::) or multicast address, since neither can be a source. To use your current IPv6 address automatically, use -6ei $(curl -s6 https://api64.ipify.org)
-  -4, --ipv4                           Connect via IPv4
-  -6, --ipv6                           Connect via IPv6
-  -d, --send-delay-ms <SEND_DELAY_MS>  Delay in milliseconds between sending to multiple destinations (IPv4 + IPv6) [default: 50]
-  -h, --help                           Print help
+  -a, --address <ADDRESS>    Address to send the command to
+  -k, --key-file <KEY_FILE>  Path to a file containing the base64 key with id (output of `ruroco-client gen` or the UI). The key itself is never accepted directly (CLI arg or otherwise): that would leak it via `ps`, shell history, or in-memory copies outliving their need
+  -c, --command <COMMAND>    Command to send [default: default]
+  -e, --permissive           Allow permissive IP validation - source IP does not have to match provided IP
+  -i, --ip <IP>              Optional IP address from which the command was sent. Must be a single IPv4 or IPv6 address (no CIDR/prefix notation - the wire format has no room for a prefix length), and not an unspecified (0.0.0.0, ::) or multicast address, since neither can be a source. To use your current IPv6 address automatically, use -6ei $(curl -s6 https://api64.ipify.org)
+  -4, --ipv4                 Connect via IPv4
+  -6, --ipv6                 Connect via IPv6
+  -h, --help                 Print help
 ```
 
-- `--ip` alone: the server rejects the packet unless it comes from exactly this address
-- `--ip` with `--permissive`: the server uses the address without comparing it. Use this to open a port for another
-  device
-- no `--ip`: the server uses the address the packet came from, see
-  [What ruroco protects against, and what not](#what-ruroco-protects-against-and-what-not)
+- no `--ip`: the server uses the address it sees. The client prints it
+- `--ip` with `--permissive`: the server uses the given address. Use this to open a port for another device
+- `--ip` alone: the server uses the given address, but only if the packet comes from it
+
+`send` waits up to 10 seconds for the result and fails if
+
+- the server does not answer
+- the command failed, took too long or does not exist, or the server does not allow the IP address. The log of
+  `ruroco-commander` on the server has the details
+- you did not use `--ip` and the server sees another address than the public IPv6 address of this device. Somebody may be
+  relaying your packets then. The command is not executed
+
+If the command takes longer than 10 seconds, `send` succeeds and tells you that the command may still be running.
 
 The key is always read from a file, so that it does not show up in `ps` or your shell history. If you store it in a
 keyring, write it to a temporary file first:
@@ -416,16 +423,17 @@ Update the client binary
 Usage: ruroco-client update [OPTIONS]
 
 Options:
-  -f, --force                Force update
-  -v, --version <VERSION>    Version
+  -f, --force                Reinstall even if the version is already installed
+  -v, --version <VERSION>    Version to install, defaults to the latest. Needed to go back to an older one
   -b, --bin-path <BIN_PATH>  Path where binaries are saved
   -s, --server               Update for server side
   -h, --help                 Print help
 ```
 
-Without `--version` it installs the latest release. Every downloaded binary is verified with an Ed25519 signature before
-it is written to disk. If the signature is missing or wrong, the update aborts and the existing binaries stay untouched.
-Releases before `v0.14.0` are not signed and can not be installed this way.
+Without `--version` it installs the latest release, but never an older one than you have. Every release contains a signed
+list with the checksums of its files. If the signature, the version or a checksum is wrong, the update aborts and the
+existing binaries stay untouched. Releases before `v0.16.0` do not have this list. They can only be installed with
+`--version`, and only their binaries are verified. Releases before `v0.14.0` are not signed and can not be installed.
 
 ### reseed
 
@@ -483,10 +491,26 @@ Options:
   -V, --version              Print version
 ```
 
+## Upgrading from 0.15.x
+
+0.16.0 is not compatible with 0.15.x. Update the server and all clients (including Android) together. Keys and config
+files stay valid.
+
+1. on every client, run `ruroco-client update` and remove `--send-delay-ms` from your scripts
+2. on the server, run
+
+   ```shell
+   sudo ~/.local/bin/ruroco-client update
+   sudo ~/.local/bin/ruroco-client update --server
+   sudo systemctl restart ruroco-commander.service ruroco.service
+   ```
+
+The server now replies to clients. If you block outgoing UDP packets on the server, allow replies from port 80.
+
 ## Upgrading from 0.14.x
 
-0.15.0 is not compatible with 0.14.x, see the [changelog](CHANGELOG.md) for all breaking changes. Update the server and
-all clients (including Android) together. Existing keys stay valid.
+0.15.0 and newer are not compatible with 0.14.x, see the [changelog](CHANGELOG.md) for all breaking changes. Update the
+server and all clients (including Android) together. Existing keys stay valid.
 
 On every client, run `ruroco-client update` and replace `send --key <KEY>` with `send --key-file <PATH>` in your scripts.
 
@@ -524,8 +548,9 @@ On the server:
 
 ### the TV or radio can not connect
 
-1. check the log of the server: `journalctl -u ruroco.service -u ruroco-commander.service`. If your packet does not show
-   up, check that UDP port 80 is open and that the address in `--address` is correct
+1. if the client says "no reply", check the log of the server:
+   `journalctl -u ruroco.service -u ruroco-commander.service`. If your packet does not show up,
+   check that UDP port 80 is open and that the address in `--address` is correct
 2. check with `sudo ufw status` for which address the port was opened
 3. compare it with the address the device uses, see [What gets opened: IPv6 or IPv4](#what-gets-opened-ipv6-or-ipv4)
 
@@ -579,57 +604,32 @@ value the server has seen and allows packets to be accepted again. The UI equiva
 When you send a command, this happens:
 
 1. the client encrypts the hash of the command name, a counter, the address of the server and the optional `--ip` with
-   the shared key and sends them to the server in one 94-byte UDP packet
-2. the server decrypts and checks the packet. It never answers. If something is wrong, it only logs an error
-3. if the packet is valid, the server passes the hash and the IP to the commander over a Unix socket
-4. the commander runs the command with that hash, with `$RUROCO_IP` set, or logs an error if there is none
+   the shared key and sends them to the server in a 94-byte UDP packet
+2. the server decrypts and checks the packet. If something is wrong, it only logs an error and does not answer
+3. if the packet is valid, the server replies with an encrypted random number. Only somebody with the key can read it and
+   send it back
+4. if the number comes back from the same address, the server passes the hash and the IP to the commander over a Unix
+   socket
+5. the commander runs the command with that hash, with `$RUROCO_IP` set, and tells the server whether it was successful
+6. the client asks the server for the result until it gets one, for up to 10 seconds
 
-```text
-     ┌─────────┐            ┌─────────┐              ┌───────────┐              
-     │ Client  │            │ Server  │              │ Commander │              
-     └────┬────┘            └────┬────┘              └─────┬─────┘              
-          │                      │                         │                    
-          │ Encrypt and send     │                         │                    
-          ├─────────────────────►│                         │                    
-          │ data via UDP         │                         │                    
-          │                      │ Decrypt and validate    │                    
-          │                      ├─────────────┐ data      │                    
-          │                      │             │           │                    
-          │                      │◄────────────┘           │                    
-          │                      │                         │                    
-          │                      │                         │                    
-          │                      │                         │                    
-┌────┬────┼──────────────────────┼─────────────────────────┼───────────────────┐
-│alt │    │                      │                         │                   │
-├────┘    │                      │ Log error               │                   │
-│if is    │                      ├─────────────┐           │                   │
-│invalid  │                      │             │           │                   │
-│         │                      │◄────────────┘           │                   │
-│         │                      │                         │                   │
-├─  ──  ──┤ ──  ──  ──  ──  ──  ─┤  ──  ──  ──  ──  ──  ── ├──  ──  ──  ──  ── │
-│else     │                      │                         │                   │
-│         │                      │ Send command name       │                   │
-│         │                      ├────────────────────────►│                   │
-│         │                      │                         │                   │
-│         │                      │                         │ Check if command  │
-│         │                      │                         │ is valid          │
-│         │                      │                         ├───────────────┐   │
-│         │                      │                         │               │   │
-│         │                      │                         │◄──────────────┘   │
-│         │                      │                         │                   │
-│         │            ┌────┬────┼─────────────────────────┼───────────────────┤
-│         │            │alt │    │                         │ Execute command   │
-│         │            ├────┘    │                         ├───────────────┐   │
-│         │            │if is    │                         │               │   │
-│         │            │valid    │                         │◄──────────────┘   │
-│         │            │         │                         │                   │
-│         │            ├─  ──  ──┤ ──  ──  ──  ──  ──  ──  ├─  ──  ──  ──  ──  │
-│         │            │else     │                         │Log Error          │
-│         │            │         │                         ├───────────────┐   │
-│         │            │         │                         │               │   │
-│         │            │         │                         │◄──────────────┘   │
-│         │            │         │                         │                   │
-└─────────┴────────────┴─────────┴─────────────────────────┴───────────────────┘
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    participant K as Commander
+    C->>S: request (command hash, counter, IPs)
+    S->>S: decrypt and check
+    Note over S: invalid: log an error, no reply
+    S->>C: challenge (random number, IP of the client)
+    C->>S: answer (random number)
+    S->>S: same address, same number, within 5 seconds?
+    S->>K: command hash and IP
+    S->>C: accepted
+    K->>K: run the command
+    K->>S: result
+    C->>S: answer again
+    S->>C: result
 ```
 
 More details are in [docs](docs/src/introduction.md).

@@ -1,32 +1,32 @@
 # src/client/send/
 
-Builds and sends the UDP packet. `core.rs` = `Sender` + packet assembly, `network.rs` = address
-resolution + socket send.
+Sends a command and answers the server's challenge. `core.rs` = `Sender` + packet assembly,
+`network.rs` = address resolution + the exchange with one destination, `fake_server.rs` = scripted
+server for tests.
 
 Flow (`Sender::create`): read the key from `cmd.key_file` into a `Zeroizing<String>` (the only
 source; `SendCommand` has no `key` field, so a stray secret can't leak via `ps`, shell history, or
 an in-memory bypass), matching the server side (`server::keys`) so the key string is wiped on drop
 rather than left in freed memory.
-Then (`Sender::send`): resolve `address` to `SocketAddr`s (filtered by
-`--ipv4`/`--ipv6`, port kept from resolution), then hand them to `send_to_destinations`, which
-tries every destination in turn (incrementing the counter, building
-`ClientData::create(cmd, !permissive, src_ip, dst_ip, counter)`, serializing to 58 bytes,
-encrypting to the 94-byte packet, and sending one datagram to that exact `SocketAddr` - not the
-original hostname, which the OS could otherwise re-resolve differently from what the encrypted
-`dst_ip` says) rather than stopping at the first failure: a hostname resolving to both an IPv4 and
-IPv6 address should still reach the server over whichever family actually works. Only fails
-(aggregating every per-destination error) if none of them worked. Sleeps `send_delay_ms` between
-destinations.
+Then (`Sender::send`): resolve `address` to `SocketAddr`s (filtered by `--ipv4`/`--ipv6`, port kept
+from resolution), then `send_to_destinations` tries them **in turn** and stops at the first one that
+answers with a challenge. It sends to that exact `SocketAddr`, not the original hostname, which the
+OS could re-resolve differently from what the encrypted `dst_ip` says. Per destination:
+`request_challenge` (2 attempts, 1s + 2s) then `answer_challenge` (2 attempts, 1s + 2s), then
+`wait_for_result` repeats the answer every 250ms for up to 10s. No result by then is not an error
+(`SendOutcome::StillRunning`), since commands may run longer on purpose (open, sleep, close).
 
-The counter is advanced **once per knock, in `send_to_destinations`**, not once per destination, so
-every datagram of one send carries the same counter. That is what makes a dual-stack send execute
-exactly once: a hostname with both an A and an AAAA record produces two datagrams, and if both
-reach the server the first is accepted and the second hits the replay check (`counter >= floor`)
-and is dropped. With a per-destination counter the second packet was strictly newer, so it
-validated too and the commander ran the command twice with a different `$RUROCO_IP` - which
-silently breaks any non-idempotent command (a toggle, a restart). Do not move `inc()` back into
-`send_data`. The trade-off is one expected replay rejection logged per dual-stack knock; it carries
-no source IP, so the shipped fail2ban filter cannot ban on it.
+`check_not_relayed` runs before the answer: a public IPv6 address isn't translated, so a different
+address in the challenge means a relay. Private, ULA and IPv4 addresses are skipped, NAT is normal there.
+A mismatch must not fall through to the next destination.
+
+Every request gets a new counter: the server may have seen the previous one and would treat the same
+counter as a replay. This can't run a command twice, because the client answers only the challenge
+whose counter matches its latest request, and the server keeps one pending command per key. For the
+same reason never move on to the next destination after a challenge was answered: the command may
+have been executed, only the confirmation got lost. `send` fails with "may have been executed" then.
+
+`receive` ignores everything unexpected instead of failing: anybody can send packets to the socket.
 
 Gotchas: the counter (`<conf_dir>/counter`, seeded to `now_nanos()`) is written to disk on every
 send, so the server's replay floor advances monotonically. `permissive` is inverted into the

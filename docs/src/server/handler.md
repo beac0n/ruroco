@@ -2,20 +2,21 @@
 
 `handler.rs` implements the validation and dispatch half of the `Server`. It is reached from the
 receive loop after the datagram has been received, size-checked, rate limited, and decrypted. Its
-job is to deserialize the plaintext into `ClientData`, run the three validation checks, persist the
-counter, and hand a `CommanderData` to the commander over the Unix socket.
+job is to deserialize the plaintext into `ClientData`, run the validation checks, persist the counter,
+and challenge the client (`handshake.rs`). The answer hands a `CommanderData` to the commander over the
+Unix socket.
 
 All functions here are `impl Server` methods with `pub(super)` visibility (callable from the parent
 `server` module but not outside the crate's server tree).
 
-## Entry point: `validate_and_send_command`
+## Entry point: `validate_and_challenge`
 
 ```rust
-pub(super) fn validate_and_send_command(
+pub(super) fn validate_and_challenge(
     &mut self,
     key_id: [u8; KEY_ID_SIZE],   // KEY_ID_SIZE == 8
-    plaintext_data: [u8; PLAINTEXT_SIZE], // PLAINTEXT_SIZE == 57
-    src_ip: IpAddr,
+    plaintext_data: [u8; PLAINTEXT_SIZE], // PLAINTEXT_SIZE == 58
+    src: SocketAddr,
 ) -> anyhow::Result<()>
 ```
 
@@ -97,11 +98,10 @@ When no guard matched, the server logs an info line and dispatches:
 ```rust
 info("Valid data for key {key_id:X?} - trying cmd {cmd} and counter {client_counter}|{server_counter:?} with {ip}");
 self.update_block_list(key_id, client_data.counter);
-self.send_command(CommanderData { cmd_hash: cmd, ip });
-Ok(())
+self.send_challenge(key_id, pending)
 ```
 
-Note the order: the blocklist is updated **before** the command is sent. The IP forwarded to the
+Note the order: the blocklist is updated **before** the challenge is sent. The IP forwarded to the
 commander is `client_data.src_ip.unwrap_or(src_ip)`: the client-declared source IP if present,
 otherwise the real packet source.
 
@@ -115,42 +115,50 @@ Calls `blocklist.add(key_id, counter)` then `blocklist.save()`. A save failure i
 `error(...)` but does not abort the request: the in-memory counter is still advanced, so the replay
 check is correct for the rest of the process lifetime even if persistence failed.
 
-## `send_command`
+## The challenge
 
-```rust
-pub(super) fn send_command(&self, data: CommanderData)
-```
+`handshake.rs` holds one `PendingCommand` per key id: the client's IP and port, the challenge, and the
+command to run. A newer request replaces it.
 
-Wraps `write_to_socket`. On success it logs `"Successfully sent data to commander"`. On failure it
-logs an `error(...)` including the socket path but **swallows the error** (returns nothing). A
-missing or unreachable commander socket therefore does not crash the server loop; it is logged and
-the next datagram is processed.
+- **`send_challenge`** encrypts a random nonce with the shared key and sends it to the client.
+- **`handle_answer`** is called for packets of type `ANSWER`. The answer must come from the IP and
+  port the challenge was sent to, contain the same counter and nonce, and arrive within 5 seconds.
+  Then it calls `write_to_socket` and replies with `ACCEPTED`. The client repeats its answer to ask for
+  the result: the command is not executed again, and the reply is `FINISHED` with a `CommandResult` as
+  soon as the commander reported one, for up to 30 seconds after the challenge. If the commander can
+  not be reached, the result is `CommanderUnreachable`.
+- **`is_handshake_peer`** exempts the address of an open challenge from the rate limit.
+
+Replies are sent with `send_from` (`socket.rs`) from the IP the client contacted.
 
 ## `write_to_socket`
 
 ```rust
-pub(super) fn write_to_socket(&self, data: CommanderData) -> anyhow::Result<()>
+pub(super) fn write_to_socket(&self, data: CommanderData) -> anyhow::Result<UnixStream>
 ```
 
 Connects to the Unix socket at `self.socket_path`, converts the `CommanderData` into its 24-byte
 array (`[u8; CMDR_DATA_SIZE]` via `From`), writes all bytes with `write_all`, then `flush`es.
 Failures are wrapped with context: `"Could not connect to socket {path}"`,
-`"Could not write {bytes} to socket {path}"`, or `"Could not flush stream for {path}"`.
+`"Could not write {bytes} to socket {path}"`, or `"Could not flush stream for {path}"`. The returned stream is non-blocking, the result is read from
+it when the client asks, so a slow command never blocks the server.
 
 ## What causes a packet to be dropped
 
 Summarising the failure modes that prevent a command from running (each returns an `Err` that is
-logged and never sent to the client):
+logged and, except for the last one, never sent to the client):
 
 | Cause | Where | Message fragment |
 | --- | --- | --- |
 | Wrong datagram length | receive loop | `Invalid read count` |
 | Rate limit exceeded | `check_rate_limit` | `Rate limit exceeded` |
 | Unknown key id / decrypt failure | `decrypt` | `Could not find key for id` |
-| Replayed/old counter | `validate_and_send_command` | `is on blocklist` |
-| Destination IP not configured | `validate_and_send_command` | `Invalid host IP` |
-| Strict source IP mismatch | `validate_and_send_command` | `Invalid source IP` |
-| Commander socket unreachable | `send_command` (logged only) | `Could not send data to commander` |
+| Replayed/old counter | `validate_and_challenge` | `is on blocklist` |
+| Destination IP not configured | `validate_and_challenge` | `Invalid host IP` |
+| Strict source IP mismatch | `validate_and_challenge` | `Invalid source IP` |
+| No open challenge, or expired | `handle_answer` | `No open challenge` |
+| Answer from another address | `handle_answer` | `answered by` |
+| Wrong nonce or counter | `handle_answer` | `Wrong answer to the challenge` |
+| Commander socket unreachable | `handle_answer` | `Could not send data to commander` |
 
-The last row is special: validation already passed and the blocklist was updated, so the counter is
-consumed even though the command did not reach the commander.
+In the last four cases the counter is already consumed, the client has to send a new request.

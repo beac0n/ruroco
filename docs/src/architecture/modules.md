@@ -72,7 +72,7 @@ only ever sends Blake2b-64 *hashes* of command names, never command strings.
 
 ### ui
 A view layer over `client`. It does not open its own sockets. When the user runs a saved
-command, the execute tab calls the client's send path synchronously. The GUI adds persistence
+command, the execute tab runs the client's send path in a background thread. The GUI adds persistence
 of saved commands (`commands_list.toml`) and, on Android, a JNI bridge for clipboard, soft
 keyboard, status-bar inset, and key storage in SharedPreferences.
 
@@ -80,8 +80,8 @@ keyboard, status-bar inset, and key storage in SharedPreferences.
 The only internet-facing component, and deliberately unprivileged. It binds the UDP socket
 (or inherits it from systemd socket activation), decrypts each datagram, enforces a per-IP
 rate limit, deserializes the plaintext, and validates it (replay floor, destination IP, strict
-source-IP match). On success it forwards a 24-byte `CommanderData` message over a Unix socket.
-It never writes anything back to the network.
+source-IP match). On success it sends a challenge, and forwards a 24-byte `CommanderData` message
+over a Unix socket once the client answered it. Invalid packets get no reply.
 
 ### commander
 The privileged half of the server side: its own top-level `src/commander` module, built as a

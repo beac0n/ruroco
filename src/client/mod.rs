@@ -28,7 +28,7 @@ pub fn run_client(client: CliClient) -> anyhow::Result<()> {
             Generator::create()?.gen()?;
             Ok(())
         }
-        CommandsClient::Send(send_command) => Sender::create(send_command)?.send(),
+        CommandsClient::Send(send_command) => Sender::create(send_command)?.send().map(|_| ()),
         CommandsClient::Update(update_command) => Updater::create(
             update_command.force,
             update_command.version,
@@ -50,6 +50,8 @@ mod tests {
     use crate::client::config::CliClient;
     use crate::client::gen::Generator;
     use crate::client::run_client;
+    use crate::client::send::fake_server::{FakeServer, Step};
+    use crate::common::command_result::CommandResult;
     use clap::Parser;
     use tempfile::TempDir;
 
@@ -82,7 +84,8 @@ mod tests {
         let result = run_client(CliClient::parse_from(vec![
             "ruroco",
             "update",
-            "--force",
+            "--version",
+            "v0.15.1",
             "--bin-path",
             bin_path,
         ]));
@@ -100,20 +103,22 @@ mod tests {
     #[test]
     fn test_send() {
         let conf_dir = set_test_conf_dir();
-        let (_key, key_path) = write_key_file(&conf_dir);
+        let (key, key_path) = write_key_file(&conf_dir);
+        let server =
+            FakeServer::start(&key, &[Step::Reply, Step::Finish(CommandResult::Succeeded)]);
 
         let result = run_client(CliClient::parse_from(vec![
             "ruroco",
             "send",
             "-a",
-            "127.0.0.1:1234",
+            &server.address.to_string(),
             "-k",
             key_path.to_str().unwrap(),
             "-i",
             "192.168.178.123",
         ]));
 
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

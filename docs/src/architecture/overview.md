@@ -57,8 +57,8 @@ per-module chapters.
 ```mermaid
 mindmap
   root((Ruroco core idea))
-    One-way
-      Server never replies
+    Silent
+      Server replies only to key holders
       Nothing to port-scan
       No oracle for attackers
     Least authority
@@ -93,7 +93,7 @@ flowchart TB
         CMD["commander (privileged)<br/>src/commander"]
         SRV -->|24-byte CommanderData<br/>over Unix socket| CMD
     end
-    CLI -->|"one 94-byte<br/>AES-256-GCM-SIV UDP datagram"| SRV
+    CLI -->|"94-byte<br/>AES-256-GCM-SIV UDP datagrams"| SRV
     CMD -->|"sh -c with $RUROCO_IP"| OS["configured shell command"]
 
     COM["common<br/>src/common<br/>crypto - protocol - ipc - fs - logging"]
@@ -103,13 +103,13 @@ flowchart TB
 ```
 
 - **`client`** (`src/client`) is the CLI. It hashes a command name, builds the plaintext,
-  encrypts it, and sends exactly one UDP datagram per destination IP. It also owns the local
+  encrypts it, sends it, and answers the challenge of the server. It also owns the local
   replay counter, key generation, self-update, and the server-setup wizard.
 - **`ui`** (`src/ui`) is an egui GUI. It is a thin view layer: it calls the client's send path
   directly rather than reimplementing networking. The same binary runs on desktop and Android.
 - **`server`** (`src/server`) is the unprivileged, internet-facing daemon. It receives the
-  datagram, decrypts it, runs rate-limit / replay / IP checks, and forwards an authorized
-  command to the commander. It never sends a network response.
+  datagram, decrypts it, runs rate-limit / replay / IP checks, challenges the client, and forwards an
+  authorized command to the commander. It never replies to invalid packets.
 - **`commander`** (`src/commander`, separate binary) is the privileged executor. It owns a local
   Unix socket, looks the command hash up in its config, and runs the configured shell command. It
   links no OpenSSL and no network code.

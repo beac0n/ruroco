@@ -2,19 +2,24 @@
 
 The client self-update subsystem lets `ruroco-client` (and, with `--server`, the server-side
 binaries) replace themselves in place from signed GitHub releases. It lives in
-`src/client/update/` and is split into three files:
+`src/client/update/` and is split into four files:
 
 - `mod.rs`: the `Updater` type, version comparison, and the per-arch/OS download orchestration.
 - `github.rs`: GitHub releases API lookup, the embedded release public key, and binary-name
   constants.
+- `checksums.rs`: verify the signed `SHA256SUMS` of a release.
 - `filesystem.rs`: download bytes, verify the Ed25519 signature, swap the on-disk binary safely,
   and set permissions/ownership.
 
-The defining security property: **every downloaded binary is verified against an Ed25519
-signature before it is written to disk**. The public key is embedded into the client at build
-time so a tampered download cannot strip or swap it. If the `.sig` asset is missing or the
-signature does not match, the update aborts and the existing binary is left untouched. As a
-result, the client can only update to releases that ship signatures (`v0.14.0` and later).
+The defining security property: **every downloaded binary is verified before it is written to disk**.
+Each release contains `SHA256SUMS` with an Ed25519 signature. The public key is embedded into the client
+at build time. The names in `SHA256SUMS` contain role, version and platform, so an old signed binary can
+not be published as a newer version. If the file is missing, or the signature or a checksum is wrong, the
+update aborts and the existing binary is left untouched.
+
+Releases before `v0.16.0` only have one `.sig` per binary, which does not prove the version. They are only
+installed with an explicit `--version`. Releases before `v0.14.0` have no signatures and can not be
+installed.
 
 ## Update flow overview
 
@@ -38,14 +43,13 @@ sequenceDiagram
     alt not force and tag_name == current
         Up-->>U: "Already using version ..." (return Ok)
     end
+    Up->>CDN: download SHA256SUMS and SHA256SUMS.sig
+    Up->>V: verify_ed25519(public_key_pem, SHA256SUMS, sig)
     Note over Up: build asset names from tag_name, ARCH, OS
     loop each target binary (server: server+commander, else client+client-ui)
         Up->>CDN: download binary bytes
-        Up->>CDN: download .sig bytes
-        Up->>V: verify_ed25519(public_key_pem, bin, sig)
-        alt signature invalid
-            V-->>Up: Err
-            Up-->>U: bail "Signature verification failed"
+        alt name not in SHA256SUMS or checksum wrong
+            Up-->>U: bail
         end
         Up->>FS: rename existing -> .old (if present)
         Up->>FS: write new binary
@@ -135,7 +139,9 @@ The orchestration entry point. Steps:
 4. Second skip: if `!force` and `current_version == api_data.tag_name`, log and return `Ok(())`.
    This catches the `version == None` (latest) case where the latest already matches what is
    installed.
-5. Branch on `self.server`:
+5. Without `--version`, refuse a release older than the running version.
+6. Download and verify `SHA256SUMS`, except for an explicit `--version` before `v0.16.0`.
+7. Branch on `self.server`:
    - **server**: download `server-{tag}-{ARCH}-{OS}` into `SERVER_BIN_NAME` (`ruroco-server`)
      with mode `0o500` and owner `ruroco`, then `commander-{tag}-{ARCH}-{OS}` into
      `COMMANDER_BIN_NAME` (`ruroco-commander`) with the same mode/owner.
@@ -164,9 +170,7 @@ lookup returns an error and the whole update aborts before anything is written.
 
 ### Gotchas
 
-- The version comparison is purely string equality of `vX.Y.Z` tags, not semantic-version
-  ordering. "Newer" effectively means "different from current". `--force` bypasses the checks
-  entirely and can therefore reinstall or downgrade.
+- Without `--version` a release older than the running version is refused, even with `--force`.
 - The download targets the exact `ARCH`/`OS` of the running binary. Cross-installing for a
   different platform is not supported through this path.
 
@@ -352,10 +356,10 @@ flowchart TB
         K3 --> E[include_bytes! embeds .pub.pem as RELEASE_PUBLIC_KEY]
     end
     subgraph ci[Release CI]
-        K4 --> S[sign each release binary -> .sig assets]
+        K4 --> S[sign SHA256SUMS and each release binary -> .sig assets]
     end
     subgraph run[Client at update time]
-        E --> V[verify_ed25519 RELEASE_PUBLIC_KEY, binary, .sig]
+        E --> V[verify_ed25519 RELEASE_PUBLIC_KEY, SHA256SUMS, .sig]
         S --> V
     end
 ```
@@ -368,9 +372,8 @@ Key points from the `Makefile` `gen_signing_key` target and the README:
   embedded into the client). It refuses to overwrite an existing private key.
 - The private key is added as the GitHub Actions secret `RUROCO_SIGNING_KEY`
   (`gh secret set RUROCO_SIGNING_KEY < keys/ruroco-release-ed25519.key`). Release CI uses it to
-  produce a `.sig` for every published binary asset.
+  sign `SHA256SUMS`. It also signs every binary, for clients before `v0.16.0`.
 - The public key is embedded into the client at build time via `include_bytes!`, so verification
   needs no network fetch and no key the attacker can substitute.
-- Only `v0.14.0` and later releases ship `.sig` assets, so those are the only versions the
-  signature-checked update path can install. Earlier releases would fail the `.sig` lookup and
-  abort.
+- `v0.14.0` and `v0.15.x` only have a `.sig` per binary and need an explicit `--version`. Earlier releases
+  have none and can not be installed.

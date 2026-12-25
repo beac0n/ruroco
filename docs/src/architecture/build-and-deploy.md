@@ -70,7 +70,7 @@ flowchart TB
     gen["make gen_signing_key<br/>(local, one-time)"] --> priv["private key<br/>ruroco-release-ed25519.key<br/>(gitignored)"]
     gen --> pub["public key<br/>ruroco-release-ed25519.pub.pem<br/>(committed, embedded in client)"]
     priv -->|gh secret set RUROCO_SIGNING_KEY| ci["GitHub Actions"]
-    ci -->|signs each release asset| sig["binary + .sig"]
+    ci -->|signs the checksums| sig["binaries + SHA256SUMS + .sig"]
     pub -->|embedded at build time| client["ruroco-client"]
     sig -->|verified before install| client
 ```

@@ -1,7 +1,7 @@
 # Introduction
 
 **Ruroco** (Run Remote Command) lets you execute a pre-configured command on a remote
-server by sending a single encrypted UDP packet. The server never answers, so from the
+server with an encrypted UDP packet. The server only answers holders of the key, so from the
 outside the relevant port looks closed: there is nothing to port-scan, nothing to
 fingerprint, and nothing to brute-force.
 
@@ -16,8 +16,10 @@ all times, and use ruroco to briefly open it only for the IP that asked, only wh
 
 ## What makes ruroco different
 
-- **One-way and silent.** The client sends one 94-byte UDP datagram. The server never
-  sends a response of any kind. An attacker probing the port learns nothing.
+- **Silent for everyone without the key.** The server only replies to valid packets. An attacker
+  probing the port learns nothing.
+- **Captured packets are useless.** The server runs a command only after the client answered an
+  encrypted challenge from the same address.
 - **The client cannot choose arbitrary commands.** Commands are defined on the server. The
   client only sends a Blake2b-64 hash of a command *name*. It literally does not transmit
   the command string, so a captured packet never reveals what runs.

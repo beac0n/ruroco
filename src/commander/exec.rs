@@ -1,6 +1,7 @@
 use super::Commander;
 use crate::commander::ip_filter;
 use crate::commander::CliCommander;
+use crate::common::command_result::CommandResult;
 use crate::common::instance_lock::InstanceLock;
 use crate::common::logging::error;
 use crate::common::{change_file_ownership, info};
@@ -78,27 +79,40 @@ impl Commander {
 
     /// Run `command` via `sh -c`, SIGKILLing its whole process group once `timeout` elapses.
     /// Output is captured through temp files instead of pipes so a chatty command can never
-    /// dead-lock on a full pipe buffer while we poll for its exit. Errors are logged, never
-    /// returned: one bad command must not take down the accept loop.
-    pub(super) fn run_command(&self, command: &str, timeout: Duration, ip: IpAddr) {
+    /// dead-lock on a full pipe buffer while we poll for its exit. Details are only
+    /// logged: one bad command must not take down the accept loop.
+    pub(super) fn run_command(
+        &self,
+        command: &str,
+        timeout: Duration,
+        ip: IpAddr,
+    ) -> CommandResult {
         if !self.allow_non_routable_ips && !Self::is_ip_allowed(ip) {
-            return;
+            return CommandResult::AddressNotAllowed;
         }
 
         match Self::execute_with_timeout(command, timeout, ip) {
             Ok((CommandExit::Completed(status), stdout, stderr)) => {
                 let msg = format!("{command} for {ip}\nstdout: {stdout}\nstderr: {stderr}");
                 if status.success() {
-                    info(format!("Execution was successful: {msg}"))
+                    info(format!("Execution was successful: {msg}"));
+                    CommandResult::Succeeded
                 } else {
-                    error(format!("Execution was not successful: {msg}"))
+                    error(format!("Execution was not successful: {msg}"));
+                    CommandResult::Failed
                 }
             }
-            Ok((CommandExit::TimedOut, stdout, stderr)) => error(format!(
-                "Execution timed out after {timeout:?} and was killed: {command} for {ip}\n\
-                 stdout: {stdout}\nstderr: {stderr}"
-            )),
-            Err(e) => error(format!("Error executing {command} for {ip}: {e}")),
+            Ok((CommandExit::TimedOut, stdout, stderr)) => {
+                error(format!(
+                    "Execution timed out after {timeout:?} and was killed: {command} for {ip}\n\
+                     stdout: {stdout}\nstderr: {stderr}"
+                ));
+                CommandResult::TimedOut
+            }
+            Err(e) => {
+                error(format!("Error executing {command} for {ip}: {e}"));
+                CommandResult::Failed
+            }
         }
     }
 
@@ -206,6 +220,7 @@ pub fn run_commander(commander: CliCommander) -> anyhow::Result<()> {
 mod tests {
     use super::{run_commander, Commander};
     use crate::commander::{CliCommander, ConfigCommander, ConfigCommands};
+    use crate::common::command_result::CommandResult;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -335,11 +350,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output_file = dir.path().join("rejected.txt");
         let output_path = output_file.to_str().unwrap();
-        create_commander(dir.path().to_path_buf(), false).run_command(
+        let result = create_commander(dir.path().to_path_buf(), false).run_command(
             &format!("touch {output_path}"),
             TEST_TIMEOUT,
             "127.0.0.1".parse().unwrap(),
         );
+        assert_eq!(result, CommandResult::AddressNotAllowed);
         assert!(!output_file.exists(), "command must not run for a rejected IP");
     }
 

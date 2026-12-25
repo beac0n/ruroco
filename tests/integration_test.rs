@@ -123,12 +123,12 @@ mod tests {
                 ip: self.client_sent_ip.clone(),
                 ipv4: false,
                 ipv6: false,
-                send_delay_ms: 50,
             })
             .expect("could not create sender");
 
             let before = SystemTime::now();
-            sender.send().expect("could not send command");
+            let result = sender.send();
+            assert_eq!(result.is_ok(), expect_file, "unexpected send result: {result:?}");
             if expect_file {
                 assert!(
                     wait_for_file(&self.test_file_path, before, Duration::from_secs(10)),
@@ -259,7 +259,7 @@ mod tests {
             .try_into()
             .expect("counter file has wrong size");
         let count = u128::from_be_bytes(bytes);
-        fs::write(counter_path, (count - 1).to_be_bytes()).expect("could not write counter");
+        fs::write(counter_path, (count - 10).to_be_bytes()).expect("could not write counter");
 
         test_data.run_client_send(false);
         test_data.assert_file_paths();

@@ -1,9 +1,10 @@
 #![allow(clippy::panic)]
 
 use crate::commander::{Commander, ConfigCommander, ConfigCommands};
+use crate::common::command_result::CommandResult;
 use crate::common::ipc::{CommanderData, CMDR_DATA_SIZE};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -35,11 +36,19 @@ fn wait_for_path(path: &Path) {
     panic!("path was not created at {path:?}");
 }
 
-fn send_to_socket(socket_path: &Path, data: CommanderData) {
+fn send_to_socket(socket_path: &Path, data: CommanderData) -> UnixStream {
     let mut stream = UnixStream::connect(socket_path).unwrap();
     let bytes: [u8; CMDR_DATA_SIZE] = data.into();
     stream.write_all(&bytes).unwrap();
     stream.flush().unwrap();
+    stream
+}
+
+fn read_result(mut stream: UnixStream) -> CommandResult {
+    let mut buffer = [0u8; 1];
+    stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    stream.read_exact(&mut buffer).unwrap();
+    buffer[0].try_into().unwrap()
 }
 
 #[test]
@@ -131,21 +140,23 @@ fn test_create_with_multiple_commands() {
 #[test]
 fn test_run_command_success() {
     let dir = tempfile::tempdir().unwrap();
-    create_commander(HashMap::new(), dir.path().to_path_buf()).run_command(
+    let result = create_commander(HashMap::new(), dir.path().to_path_buf()).run_command(
         "echo hello",
         TEST_TIMEOUT,
         "1.2.3.4".parse().unwrap(),
     );
+    assert_eq!(result, CommandResult::Succeeded);
 }
 
 #[test]
 fn test_run_command_failure() {
     let dir = tempfile::tempdir().unwrap();
-    create_commander(HashMap::new(), dir.path().to_path_buf()).run_command(
+    let result = create_commander(HashMap::new(), dir.path().to_path_buf()).run_command(
         "false",
         TEST_TIMEOUT,
         "1.2.3.4".parse().unwrap(),
     );
+    assert_eq!(result, CommandResult::Failed);
 }
 
 #[test]
@@ -169,12 +180,13 @@ fn test_run_command_timeout_kills_slow_command() {
     let output_path = output_file.to_str().unwrap();
 
     let start = Instant::now();
-    create_commander(HashMap::new(), dir.path().to_path_buf()).run_command(
+    let result = create_commander(HashMap::new(), dir.path().to_path_buf()).run_command(
         &format!("sleep 5 && touch {output_path}"),
         Duration::from_secs(1),
         "1.2.3.4".parse().unwrap(),
     );
     let elapsed = start.elapsed();
+    assert_eq!(result, CommandResult::TimedOut);
 
     assert!(
         elapsed < Duration::from_secs(4),
@@ -234,7 +246,7 @@ fn test_run_cycle_over_socket() {
 
     let socket_path = socket_dir.join("ruroco.socket");
     wait_for_path(&socket_path);
-    send_to_socket(
+    let stream = send_to_socket(
         &socket_path,
         CommanderData {
             cmd_hash,
@@ -242,7 +254,7 @@ fn test_run_cycle_over_socket() {
         },
     );
 
-    thread::sleep(Duration::from_millis(500));
+    assert_eq!(read_result(stream), CommandResult::Succeeded);
     assert!(output_file.exists(), "command was not executed");
     let _ = fs::remove_file(&socket_path);
 }
@@ -256,7 +268,7 @@ fn test_run_cycle_unknown_command() {
 
     let socket_path = socket_dir.join("ruroco.socket");
     wait_for_path(&socket_path);
-    send_to_socket(
+    let stream = send_to_socket(
         &socket_path,
         CommanderData {
             cmd_hash: 99999,
@@ -264,7 +276,7 @@ fn test_run_cycle_unknown_command() {
         },
     );
 
-    thread::sleep(Duration::from_millis(200));
+    assert_eq!(read_result(stream), CommandResult::UnknownCommand);
     assert!(socket_path.exists(), "commander should still be running");
     let _ = fs::remove_file(&socket_path);
 }
@@ -283,7 +295,7 @@ fn test_read_from_stream() {
                 cmd_hash: 42,
                 ip: "10.0.0.1".parse().unwrap(),
             },
-        );
+        )
     });
 
     let (mut stream, _) = listener.accept().unwrap();

@@ -20,29 +20,31 @@ sequenceDiagram
     U->>C: ruroco-client send -a host:port -k KEY -c open_port
     Note over C: acquire single-instance lock
     C->>C: resolve host to IP(s), filter by --ipv4/--ipv6
-    loop for each destination IP
+    loop for each destination IP, until one answers (2 attempts each)
         C->>C: increment + persist counter (u128 ns)
         C->>C: ClientData::create(cmd, strict, src_ip, dst_ip, counter)
-        C->>C: serialize to 58-byte plaintext
-        C->>C: encrypt: IV(12)+tag(16)+ct(58) = 86 bytes
-        C->>C: prepend 8-byte key_id => 94-byte packet
-        C->>Net: send one UDP datagram
-        C->>C: sleep send_delay_ms
+        C->>C: serialize, encrypt, prepend key_id => 94-byte packet
+        C->>Net: send request
     end
     Net->>S: 94-byte datagram arrives
-    S->>S: split key_id (8) + ciphertext (86)
-    S->>S: look up CryptoHandler by key_id
     S->>S: RateLimiter::check(source_ip)
-    S->>S: decrypt + GCM tag verify
+    S->>S: look up CryptoHandler by key_id, decrypt + GCM tag verify
     S->>S: deserialize ClientData (58 bytes)
     S->>S: validate (replay, dst_ip, strict src_ip)
     S->>S: persist new counter to blocklist
+    Note over S: nothing was sent to the client until here
+    S->>C: challenge (counter, random nonce, client IP)
+    C->>S: answer (same counter and nonce)
+    S->>S: same IP and port, same nonce, within 5 s
     S->>Sock: send 24-byte CommanderData (cmd_hash + ip)
-    Note over S: server NEVER replies to the client
+    S->>C: accepted
     Sock->>Cmd: 24 bytes
     Cmd->>Cmd: look up command string by hash
     Cmd->>Sh: sh -c "<command>" with RUROCO_IP set
-    Sh-->>Cmd: exit status (logged, not returned)
+    Sh-->>Cmd: exit status
+    Cmd->>S: result (1 byte)
+    C->>S: answer again, every 250 ms
+    S->>C: finished (result)
 ```
 
 ## Phase 1: the client builds and sends the packet
@@ -52,8 +54,8 @@ Driven by `Sender::send` ([send/](../client/send.md)).
 1. **Lock.** The client acquires a PID-based single-instance lock at `<conf_dir>/client.lock`
    so two runs cannot race the counter ([lock.rs](../client/counter-lock-gen-util.md)).
 2. **Resolve.** The destination `--address` is resolved to one or more IPs, filtered by the
-   `--ipv4` / `--ipv6` flags. The client then loops over each destination IP.
-3. **Counter.** For each IP it increments the persistent counter and writes it to disk
+   `--ipv4` / `--ipv6` flags. The client then tries them one after the other.
+3. **Counter.** For each attempt it increments the persistent counter and writes it to disk
    immediately. The counter is a `u128` nanosecond value, seeded to "now" on first use, and is
    strictly increasing ([counter.rs](../client/counter-lock-gen-util.md)). This is what makes
    replays impossible.
@@ -66,8 +68,8 @@ Driven by `Sender::send` ([send/](../client/send.md)).
    ([Cryptography](./cryptography.md)).
 6. **Frame.** The 8-byte `key_id` is prepended, giving the final **94-byte** packet. The key_id
    tells the server which shared key to use without revealing it.
-7. **Send.** Exactly one UDP datagram goes out per destination IP, with `send_delay_ms` between
-   IPs. The client does not wait for and does not expect a reply.
+7. **Send.** The datagram goes to the first destination. If no challenge arrives within 1 s, and 2 s
+   for the second attempt, the client continues with the next IP.
 
 ## Phase 2: the server receives and validates
 
@@ -96,8 +98,14 @@ Driven by the server main loop and `handler.rs` ([Server Overview](../server/ove
      real source IP of the datagram.
 8. **Persist.** On success the new counter becomes the blocklist floor and is written to disk, so
    the same packet can never be accepted again, even across restarts.
-9. **Forward.** The server sends a 24-byte `CommanderData` (`cmd_hash[0:8]` + `ip[8:24]`) over the
-   Unix socket. It then goes back to listening. It never replies to the client.
+9. **Challenge.** The server replies with a random nonce, encrypted with the shared key, and
+   remembers the command together with the client's IP and port
+   ([handshake.rs](../server/handler.md#the-challenge)).
+10. **Answer.** The client decrypts the nonce and sends it back. The server accepts it only from the
+    same IP and port, and only within 5 seconds.
+11. **Forward.** The server sends a 24-byte `CommanderData` (`cmd_hash[0:8]` + `ip[8:24]`) over the
+    Unix socket and confirms this to the client.
+12. **Result.** The client repeats its answer until the server has the result from the commander.
 
 ## Phase 3: the commander executes
 
@@ -105,11 +113,12 @@ Driven by the top-level commander module (`mod.rs` + `exec.rs`) ([commander](../
 
 1. **Receive.** The commander reads the 24-byte `CommanderData` from the Unix socket.
 2. **Look up.** It hashes each configured command name with Blake2b-64 and finds the one matching
-   `cmd_hash`. An unknown hash is logged and ignored.
+   `cmd_hash`. An unknown hash is logged and not executed.
 3. **Execute.** It runs the configured shell string via `sh -c`, with the environment variable
    `RUROCO_IP` set to the requesting client's IP (so commands can reference `$RUROCO_IP`, for
    example to allow that exact IP through the firewall).
-4. **Done.** The exit status is logged. Nothing is sent back to the server or the client.
+4. **Done.** The output and exit status are logged. Only a one-byte `CommandResult` goes back to the
+   server, which passes it to the client.
 
 ## Why this shape
 
@@ -121,8 +130,10 @@ Driven by the top-level commander module (`mod.rs` + `exec.rs`) ([commander](../
   before sending and the server advances its floor only after accepting. Combined with the
   strictly-greater check, this guarantees monotonic, gap-tolerant replay protection even if
   packets are lost or reordered.
-- **No response, ever.** The absence of a reply is a feature. There is no oracle to probe and no
-  packet for an attacker to elicit.
+- **Silence before validation.** Without the key nobody gets a reply, so there is no oracle to probe.
+- **Challenge before execution.** The request alone does not prove where its sender is. Without the
+  challenge, somebody who captures a request and blocks the original could send it from their own
+  address and get the port opened for it.
 
 Continue with the [Wire Protocol](./protocol.md) to see the exact bytes, or jump straight into a
 subsystem via [Client Overview](../client/overview.md) or [Server Overview](../server/overview.md).

@@ -27,6 +27,10 @@ on the IP, so an IPv4 client IP arrives at the commander as a plain `IpAddr::V4`
 *produces* a `CommanderData` (in `handler.rs`) and connects to the socket; the commander *consumes*
 it and binds the socket.
 
+The commander answers on the same connection with one byte, a `CommandResult`
+(`src/common/command_result.rs`): succeeded, failed, timed out, unknown command or address not allowed.
+The output of the command is not part of it.
+
 ## The socket path
 
 ```rust

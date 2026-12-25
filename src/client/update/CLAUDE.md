@@ -1,16 +1,16 @@
 # src/client/update/
 
 Self-update from GitHub releases. `github.rs` = release/version lookup + download,
-`filesystem.rs` = verify + replace.
+`filesystem.rs` = verify + replace, `checksums.rs` = signed `SHA256SUMS`.
 
 Flow (`Updater::update`): compare current vs latest release, skip unless newer or `force`. Unless
 an explicit `--version` was given, refuses to install a tag older than the running version
-(`is_downgrade`, a pure semver-triple comparison) - an explicit `--version` always does exactly
+(`is_downgrade`, a pure semver-triple comparison), even with `--force` - an explicit `--version` always does exactly
 what was asked, including a deliberate rollback. For every target (list of (asset prefix, target
 name, mode, chown user) driven by `binary_targets`, looping over commander+server or
-client+client-ui): download the binary and its signature and **verify Ed25519** against the
-embedded public key (`keys/ruroco-release-ed25519.pub.pem`, private key is a CI secret) -
-`download_and_verify_bin` does this without touching disk. Only once every target has downloaded
+client+client-ui): download the binary and verify it against `SHA256SUMS`, whose **Ed25519
+signature** was checked with the embedded public key (`keys/ruroco-release-ed25519.pub.pem`, private
+key is a CI secret), all without touching disk. Only once every target has downloaded
 and verified does `swap_all` run `save_bin` for each: copy the existing binary to `.old` (rollback
 snapshot), then atomically replace the target via `write_atomic_with_mode` (temp file + rename,
 exec bits set before the swap), so the target always holds a complete binary (client `0o755`,
@@ -38,6 +38,13 @@ earlier version. On a successful `--server`
 update, `update()` logs a reminder to restart `ruroco-server`/`ruroco-commander`; nothing restarts
 them automatically.
 
+Why `SHA256SUMS`: a signature of the bare binary says nothing about its name, so whoever can publish
+releases could offer an old signed binary as a newer version, or a client as the server. The signed
+file contains the asset names, which include role and version. Only an explicit `--version` older
+than `FIRST_VERSION_WITH_CHECKSUMS` falls back to the per-binary `.sig` (`download_and_verify_bin`).
+Never fall back because the file is missing: that is what an attacker would cause. CI keeps
+uploading the `.sig` files for 0.14/0.15 clients.
+
 Every HTTP call goes through `http_agent()`, never a bare `ureq::get` or a default agent. ureq 2.x
 defaults `timeout_connect` to 30s but leaves read/write **unbounded**, so a server that accepts the
 connection and then sends nothing hangs `update` forever. The agent sets connect 10s and read/write
@@ -56,5 +63,5 @@ generated keypair and a local HTTP server instead of hitting GitHub. Network-dep
 gated behind `#[test_with::env(TEST_ONLINE)]`. The test module lives in the sibling `mod_tests.rs`
 (loaded via `#[path]`), not inline in `mod.rs`.
 
-`client::tests::test_update` passes `--force`: without it the downgrade guard fails the test (and thereby the release
+`client::tests::test_update` installs a fixed `--version`: "latest" fails the downgrade guard (and thereby the release
 job) whenever `Cargo.toml` is bumped before the matching GitHub release exists.

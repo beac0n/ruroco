@@ -1,6 +1,6 @@
 //! The network-facing server (unprivileged, `with-server`): owns the UDP socket, decrypts incoming
 //! packets, runs replay/IP/rate validation, and forwards a `CommanderData` to the privileged
-//! commander over the Unix socket. The server never replies.
+//! commander over the Unix socket. It only replies to packets that passed validation.
 //!
 //! The commander it talks to lives in the top-level `commander` module; the shared config
 //! (`ConfigServer`) and IPC contract (`CommanderData`, socket path) live in `common`.
@@ -11,6 +11,7 @@ pub mod blocklist;
 pub mod config;
 mod error_throttle;
 mod handler;
+mod handshake;
 mod keys;
 mod listener;
 mod rate_limiter;

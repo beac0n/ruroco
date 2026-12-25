@@ -15,7 +15,7 @@ classDiagram
         +encrypt(plaintext_58B) Result
         +decrypt(blob_86B) Result
     }
-    note for CryptoHandler "ZeroizeOnDrop. Debug redacts the key. gen_key and encrypt are with-client. decrypt is with-server."
+    note for CryptoHandler "ZeroizeOnDrop. Debug redacts the key. gen_key is with-client."
 ```
 
 ## handler.rs
@@ -51,7 +51,7 @@ Security hygiene baked into the type:
 Adds the AES-256-GCM-SIV operations as feature-gated `impl CryptoHandler` blocks. Local constants:
 `IV_SIZE = 12`, `TAG_SIZE = 16`.
 
-### encrypt (with-client)
+### encrypt
 
 ```rust
 pub(crate) fn encrypt(&self, plaintext: &[u8; 58]) -> anyhow::Result<[u8; 86]>
@@ -70,7 +70,7 @@ so an accidental IV repeat only reveals whether two plaintexts were equal (rejec
 replay counter) rather than enabling key recovery, the random IV is defense in depth plus wire
 indistinguishability.
 
-### decrypt (with-server)
+### decrypt
 
 ```rust
 pub(crate) fn decrypt(&self, iv_tag_ciphertext: &[u8; 86]) -> anyhow::Result<[u8; 58]>
@@ -130,8 +130,6 @@ helper, not a security-critical primitive.
 
 ## Gotchas
 
-- `encrypt` is client-only and `decrypt` is server-only by feature gate, mirroring the one-way data
-  flow. A binary that only sends never links the decrypt path and vice versa.
 - The key string's `key_id` is **not** secret; only the 32-byte key is. Treat the whole base64
   string as a secret anyway, since it contains the key.
 - Never log a `CryptoHandler` expecting to see the key: the `Debug` impl redacts it by design.

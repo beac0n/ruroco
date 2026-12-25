@@ -11,8 +11,9 @@ ruroco follows SemVer. Security fixes land on the latest minor release; older mi
 
 | Version  | Supported          | Notes                                                              |
 | -------- | ------------------ | ------------------------------------------------------------------ |
-| 0.15.x   | :white_check_mark: | Current line. AES-256-GCM-SIV packets, Ed25519-signed releases.    |
-| 0.14.x   | :x:                | AES-256-GCM packets, incompatible with 0.15.x. Upgrade.            |
+| 0.16.x   | :white_check_mark: | Current line. Challenge before a command runs, signed checksums.   |
+| 0.15.x   | :x:                | No challenge, incompatible with 0.16.x. Upgrade.                   |
+| 0.14.x   | :x:                | AES-256-GCM packets, incompatible with newer versions. Upgrade.    |
 | < 0.14.0 | :x:                | Pre-signing releases; updates cannot be verified. Upgrade.         |
 
 When a fix ships, update with `ruroco-client update` (client) and `ruroco-client update --server` (server binaries);
@@ -36,8 +37,8 @@ The on-disk formats are local state, not cross-version wire contracts, and need 
 
 ## Threat model
 
-ruroco's job is narrow: deliver one authenticated, encrypted UDP packet that names (by hash) a pre-configured action,
-and run that action on the server. There is no session, no response, and no network access granted to the client. The
+ruroco's job is narrow: deliver an authenticated, encrypted request that names (by hash) a pre-configured action, make
+sure that it comes from a holder of the key, and run that action on the server. There is no session and no tunnel. The
 model below states what we defend against, what we explicitly do not, and how keys are managed over their lifetime.
 
 ### System boundaries
@@ -45,7 +46,7 @@ model below states what we defend against, what we explicitly do not, and how ke
 - **Client** (untrusted position on the internet): holds the shared key, sends 94-byte packets. Never learns the
   command strings; only sends a Blake2b-64 hash of a command name.
 - **Server** (network-facing, unprivileged): receives packets, decrypts, validates, forwards a command hash to the
-  commander over a local Unix socket. Never replies on the network. Holds the shared key(s).
+  commander over a local Unix socket. Only replies to packets that passed validation. Holds the shared key(s).
 - **Commander** (root, not network-facing): owns `commands.toml`, maps the hash to a command string, runs it. Trusts
   the local Unix socket.
 
@@ -63,7 +64,7 @@ unprivileged server; only a fixed-size message of `(command hash, IP)` crosses t
   server that has never seen that key: a fresh install, a rebuilt host, or a wiped/relocated `blocklist_dir`. This is
   accepted deliberately. The counter is a sequence rather than a wall-clock value, so seeding new keys to "now"
   instead would reject every packet from any client whose counter predates the server, permanently and with no
-  client-side signal, since the protocol sends nothing back. Keep `blocklist_dir` on persistent storage
+  explanation for the user, since the server does not reply to them. Keep `blocklist_dir` on persistent storage
   (the shipped unit uses `StateDirectory=ruroco`, i.e. `/var/lib/ruroco`) and this window never opens.
 - **Forward-dated / clock-jump packets.** A counter further in the future than `now + max_clock_skew_seconds` is
   rejected and does *not* advance the blocklist, so a single bogus far-future packet cannot lock out a key.
@@ -73,13 +74,23 @@ unprivileged server; only a fixed-size message of `(command hash, IP)` crosses t
   source IP against the real UDP source unless `--permissive` is set. With `--permissive` the operator is expected to
   supply a verified external IP (e.g. from an IP-echo service). All IPs are normalized to IPv6-mapped (16 bytes). The
   packet also pins the destination IP, which must be in the server's configured `ips`.
-- **Flooding / DoS (amplification and state exhaustion).** The server never responds, so it cannot be used as a UDP
-  reflector/amplifier. A per-source-IP rate limiter (`src/server/rate_limiter.rs`) caps requests per second and
+- **Captured requests sent from another address.** A request alone never runs a command. The server replies with a
+  challenge (random 128-bit nonce, encrypted with the shared key), and only runs the command if the answer arrives within
+  5 seconds from the same IP and port. An attacker who captures a request, keeps it from reaching the server and sends it
+  from their own address gets a challenge they can not answer. An answer is only valid for the address its challenge was
+  sent to. See `src/server/handshake.rs`.
+- **Flooding / DoS (amplification and state exhaustion).** The server only replies to valid packets, with a packet
+  of the same size, so it cannot be used as a UDP amplifier.
+  A per-source-IP rate limiter (`src/server/rate_limiter.rs`) caps requests per second and
   lazily evicts stale entries so a flood of spoofed unique source IPs cannot grow server memory without bound.
-- **Port scanning / fingerprinting.** No response is ever sent to any packet, valid or not, so scanning reveals nothing.
-- **Supply-chain (release tampering).** Release binaries are signed with Ed25519 in CI. The client embeds the public
-  key at build time and verifies the `.sig` before writing any update to disk; a missing or bad signature aborts the
-  update and leaves the existing binary untouched. Verification covers `v0.14.0` and later.
+- **Port scanning / fingerprinting.** The server does not reply to packets that are invalid, replayed or
+  encrypted with an unknown key, so scanning reveals nothing. Somebody who can observe the traffic sees the replies.
+- **Supply-chain (release tampering).** Every release contains `SHA256SUMS`, signed with Ed25519 in CI. The client embeds
+  the public key at build time and verifies the signature and the checksums before writing any update to disk. The file
+  names in `SHA256SUMS` contain role and version, so old signed binaries can not be published as a newer version or in
+  place of another binary. Without an explicit `--version` the client never installs an older version than its own.
+  Releases before `v0.16.0` only have a signature per binary, which does not prove the version. They are only installed
+  if the user asks for that version.
 - **Command enumeration from a compromised server.** Commands live in `commands.toml`, read only by the root commander
   (installed `root`-owned, mode `0600`). A compromised server process cannot read the command set and, because commands
   are referenced by hash, can only trigger commands whose hashes it observes in live traffic, never dormant ones.
@@ -105,13 +116,18 @@ unprivileged server; only a fixed-size message of `(command hash, IP)` crosses t
   only increment, so a later clock change does not affect them.
 - **Traffic analysis / metadata.** Packet size is fixed and contents are encrypted, but an observer can still see that
   a 94-byte UDP packet was sent to the server, and when.
-- **Rate limiting keyed on a spoofable source IP.** The server never replies, so nothing prevents an attacker from
-  spoofing a UDP source address. This means the per-IP and global caps in `src/server/rate_limiter.rs` can themselves
+- **Rate limiting keyed on a spoofable source IP.** The limiter runs before a sender is known, so nothing
+  prevents an attacker from spoofing a UDP source address. This means the per-IP and global caps in `src/server/rate_limiter.rs` can themselves
   be abused pre-authentication: spoofing a legitimate client's address can burn that client's per-IP budget, and
   spraying enough distinct spoofed sources can trip the global cap and rate-limit all knocks. We accept this because
-  the limiter's job is to bound decrypt work under a flood, not to defend a specific IP's availability; the packet's
-  own authentication and replay protection are unaffected either way, since a spoofed packet still cannot decrypt or
-  replay successfully.
+  the limiter's job is to bound decrypt work under a flood, not to defend a specific IP's availability. A request that
+  is dropped this way stays unused, but whoever captured it can not answer the challenge.
+- **Relaying the whole exchange live.** An attacker who controls the client's connection (router, provider) can forward
+  request, challenge and answer through their own address while the client is sending. The server then sees the address
+  of the attacker and uses it as `$RUROCO_IP`, unless the client sent `--ip`. If the client sends from a public IPv6
+  address, it compares it with the address the server sees and does not answer the challenge if they differ. Behind NAT
+  it does not know its own public address, so it can only print the one the server sees. Tying access to a key instead of an
+  address needs a tunnel, e.g. WireGuard.
 
 ### Key lifecycle
 

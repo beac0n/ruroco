@@ -127,14 +127,11 @@ takes the commander down.
 
 ```rust
 fn run_cycle(&self, stream: &mut UnixStream) -> anyhow::Result<()> {
-    let msg = Commander::read(stream)?;            // [u8; 24]
-    let cmdr_data: CommanderData = msg.into();
-    let cmd = self.cmds.get(&cmdr_data.cmd_hash)
-        .ok_or_else(|| anyhow!("Unknown command name: {cmd_hash}"))?;
-    info(format!("Running command ({cmd_hash}) {cmd}"));
-    self.run_command(cmd, cmdr_data.ip);
-    Ok(())
+    let result = self.execute(Commander::read(stream)?.into()); // [u8; 24] -> CommanderData
+    stream.write_all(&[result.into()])                          // one byte back to the server
 }
+
+fn execute(&self, data: CommanderData) -> CommandResult;
 
 fn read(stream: &mut UnixStream) -> anyhow::Result<[u8; CMDR_DATA_SIZE]>;
 ```
@@ -142,7 +139,7 @@ fn read(stream: &mut UnixStream) -> anyhow::Result<[u8; CMDR_DATA_SIZE]>;
 `read` fills a fixed 24-byte buffer. The lookup `self.cmds.get(&cmd_hash)` is the point where the
 opaque hash the client sent is finally resolved to a concrete shell string, and it happens only
 inside the privileged process. A hash with no matching name produces `"Unknown command name:
-{hash}"` (logged, connection dropped).
+{hash}"` in the log and `CommandResult::UnknownCommand` for the server.
 
 ## `exec.rs`: socket setup and shell execution
 
@@ -174,8 +171,8 @@ pub(super) fn create_listener(&self) -> anyhow::Result<UnixListener> {
 ```rust
 const ENV_PREFIX: &str = "RUROCO_";
 
-pub(super) fn run_command(&self, command: &str, ip: IpAddr) {
-    if !self.allow_non_routable_ips && !Self::is_ip_allowed(ip) { return; } // reject non-routable
+pub(super) fn run_command(&self, command: &str, timeout: Duration, ip: IpAddr) -> CommandResult {
+    if !self.allow_non_routable_ips && !Self::is_ip_allowed(ip) { return AddressNotAllowed; }
     Command::new("sh")
         .arg("-c")
         .arg(command)

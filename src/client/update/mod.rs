@@ -1,3 +1,4 @@
+mod checksums;
 mod filesystem;
 mod github;
 
@@ -14,6 +15,7 @@ use std::env::consts::{ARCH, OS};
 use std::path::PathBuf;
 use std::time::Duration;
 
+const FIRST_VERSION_WITH_CHECKSUMS: &str = "v0.16.0";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -52,7 +54,7 @@ pub(crate) struct Updater {
 impl Updater {
     /// Create the updater for updating the client binary to the latest version
     ///
-    /// * `force` - force the update even if the client is already up to date
+    /// * `force` - reinstall even if the client is already up to date
     /// * `version` - the version to update to, if not specified, the latest version will be used
     /// * `bin_path` - the path to the directory where the binary will be saved
     /// * `server` - if true, the server binaries will be downloaded instead of the client binaries
@@ -102,10 +104,9 @@ impl Updater {
             return Ok(());
         }
 
-        // Refuse to downgrade on an implicit "update to latest": an explicit --version always
-        // does exactly what was asked (including rolling back), since that is a deliberate choice
-        // the caller made, not something the tool should second-guess.
-        if !self.force && self.version.is_none() {
+        // Refuse to downgrade on an implicit "update to latest", even with --force: only an explicit
+        // --version is a deliberate choice to roll back.
+        if self.version.is_none() {
             match Self::is_downgrade(&current_version, &api_data.tag_name) {
                 Some(true) => bail!(
                     "Refusing to downgrade from {current_version} to {}; pass --version {} \
@@ -124,16 +125,33 @@ impl Updater {
         let assets = &api_data.assets;
         let tag = &api_data.tag_name;
 
+        // Older releases only sign the bare binaries, which does not prove their version.
+        let is_old_release = Self::is_downgrade(FIRST_VERSION_WITH_CHECKSUMS, tag) == Some(true);
+        let checksums = if self.version.is_some() && is_old_release {
+            None
+        } else {
+            Some(self.download_checksums(assets)?)
+        };
+
         // Resolve, download, and verify every target before swapping any of them in, so a missing
         // or failing asset can never leave some binaries updated and others on the old version.
         let mut verified = Vec::new();
         for (prefix, target_name, mode, owner) in self.binary_targets() {
             let bin_name = format!("{prefix}-{tag}-{ARCH}-{OS}");
-            let bin_bytes = self.download_and_verify_bin(
-                Self::get_download_url(assets, &bin_name)?,
-                Self::get_download_url(assets, &format!("{bin_name}.sig"))?,
-                target_name,
-            )?;
+            let bin_url = Self::get_download_url(assets, &bin_name)?;
+            let bin_bytes = match &checksums {
+                Some(checksums) => {
+                    info(format!("downloading from {bin_url}"));
+                    let bin_bytes = Self::download_bytes(&bin_url)?;
+                    checksums.verify(&bin_name, &bin_bytes)?;
+                    bin_bytes
+                }
+                None => self.download_and_verify_bin(
+                    bin_url,
+                    Self::get_download_url(assets, &format!("{bin_name}.sig"))?,
+                    target_name,
+                )?,
+            };
             verified.push((bin_bytes, target_name, mode, owner));
         }
 

@@ -126,16 +126,14 @@ inside it). Each row:
 
 - A blue ▶ **run** `icon_button` on the left.
 - A right-to-left layout with a red 🗑 **delete** `icon_button` anchored right and the command name
-  in a bordered box whose stroke color comes from `state.color_for(cmd)` (gray = not run, green =
-  last run ok, red = last run failed).
+  in a bordered box whose stroke color comes from `state.color_for(cmd)` (gray = not run, yellow =
+  running or no result after 10 s, green = successful, red = failed).
 
 Deferred mutation: clicks set `to_delete` / `to_exec` locals; after the loop, delete removes the
 command from both `state.status` (by `StatusKey`) and `commands_list` (auto-saves), and run calls
 `exec_command`.
 
-`exec_command` is the bridge to the client. It logs, trims the key (empty key -> `None`), builds a
-`send ...` string via `data_to_command(&cmd, key_opt)`, splits it on whitespace, prepends `"ruroco"`,
-parses it into `CliClient` with `CliClient::try_parse_from`, and runs `run_client_send`. This is the
-client's real send path, called **synchronously on the UI thread**: a slow send blocks rendering.
-On success it records `Status::Ok`; on error it logs and records `Status::Err`. There is no async,
-spinner, or response (the protocol is one-way).
+`exec_command` is the bridge to the client. It writes the key to a temporary file, builds a `SendCommand`
+and calls `Sender::create` on the UI thread (it needs the config dir, on Android via JNI). `send` runs in a
+background thread, because it waits for the server. `ExecuteState::poll_running` picks up the result.
+Only one command runs at a time, since all of them share the counter file.

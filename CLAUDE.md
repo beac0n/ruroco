@@ -5,9 +5,9 @@ All CLAUDE.md files in this repo (root and nested) MUST be concise and short. Pe
 
 ## Project
 
-Ruroco (Run Remote Command): encrypted, one-way UDP remote command execution in Rust. Client sends a single 94-byte
-AES-256-GCM-SIV packet; server decrypts, checks replay, forwards to
-commander over a Unix socket.
+Ruroco (Run Remote Command): encrypted UDP remote command execution in Rust. Client sends a 94-byte
+AES-256-GCM-SIV request; server decrypts, checks replay, sends a challenge, and forwards to the
+commander over a Unix socket once the client answered it.
 
 ## Commands
 
@@ -47,7 +47,9 @@ binary builds with `--no-default-features` plus its own feature (`with-client`/`
 
 - Server and Commander are separate processes (privilege separation via Unix socket).
 - Client never knows actual commands: only sends Blake2b-64 hashes of command names.
-- Server never sends responses (completely unidirectional).
+- Server only replies to packets that decrypt and pass validation, always with 94 bytes. Anything else gets silence.
+- The client only learns a one-byte `CommandResult`, never the output of a command.
+- No command runs before its client answered a challenge from the same IP:port.
 - All IPs stored internally as IPv6-mapped (16 bytes).
 - Counter is a nanosecond timestamp (u128), not sequential; gaps are expected.
 

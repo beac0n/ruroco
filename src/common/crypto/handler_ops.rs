@@ -1,19 +1,12 @@
-#[cfg(any(feature = "with-client", feature = "with-server"))]
 use anyhow::Context;
-#[cfg(any(feature = "with-client", feature = "with-server"))]
 use openssl::cipher::Cipher;
-#[cfg(any(feature = "with-client", feature = "with-server"))]
 use openssl::cipher_ctx::CipherCtx;
-#[cfg(feature = "with-client")]
 use openssl::rand::rand_bytes;
 
 use super::handler::CryptoHandler;
-#[cfg(any(feature = "with-client", feature = "with-server"))]
 use crate::common::protocol::{CIPHERTEXT_SIZE, PLAINTEXT_SIZE};
 
-#[cfg(any(feature = "with-client", feature = "with-server"))]
 const IV_SIZE: usize = 12;
-#[cfg(any(feature = "with-client", feature = "with-server"))]
 const TAG_SIZE: usize = 16;
 
 // AES-256-GCM-SIV (RFC 8452): nonce-misuse-resistant AEAD. A repeated nonce only ever leaks
@@ -21,13 +14,11 @@ const TAG_SIZE: usize = 16;
 // catastrophic key recovery of plain GCM. Requires OpenSSL >= 3.2 (fetched from the default
 // provider). The counter lives inside the authenticated plaintext, so replay protection is bound
 // to the message; the 12-byte nonce stays random to keep packets indistinguishable on the wire.
-#[cfg(any(feature = "with-client", feature = "with-server"))]
 fn gcm_siv() -> anyhow::Result<Cipher> {
     Cipher::fetch(None, "AES-256-GCM-SIV", None)
         .with_context(|| "Could not fetch AES-256-GCM-SIV cipher (requires OpenSSL >= 3.2)")
 }
 
-#[cfg(feature = "with-client")]
 impl CryptoHandler {
     pub(crate) fn encrypt(
         &self,
@@ -62,7 +53,6 @@ impl CryptoHandler {
     }
 }
 
-#[cfg(feature = "with-server")]
 impl CryptoHandler {
     pub(crate) fn decrypt(
         &self,

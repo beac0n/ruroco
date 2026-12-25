@@ -1,21 +1,23 @@
 use crate::common::client_data::ClientData;
 use crate::common::ipc::CommanderData;
-use crate::common::logging::{error, info};
-use crate::common::now_nanos;
+use crate::common::logging::info;
+use crate::common::{normalize_ip, now_nanos};
+use crate::server::handshake::PendingCommand;
 use crate::server::Server;
 use anyhow::{anyhow, Context};
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 impl Server {
-    pub(super) fn validate_and_send_command(
+    pub(super) fn validate_and_challenge(
         &mut self,
         key_id: [u8; crate::common::protocol::KEY_ID_SIZE],
         plaintext_data: [u8; crate::common::protocol::PLAINTEXT_SIZE],
-        src_ip: IpAddr,
+        src: SocketAddr,
     ) -> anyhow::Result<()> {
+        let src_ip = normalize_ip(src.ip());
         let max_future_counter = now_nanos()?
             .saturating_add(u128::from(self.config.max_clock_skew_seconds) * 1_000_000_000);
 
@@ -49,12 +51,14 @@ impl Server {
                 let server_counter = self.blocklist.get_counter(key_id);
                 let client_counter = client_data.counter;
                 let ip = client_data.src_ip.unwrap_or(src_ip);
-                info(format!("Valid data for key {key_id:X?} - trying cmd {cmd} and counter {client_counter}|{server_counter:?} with {ip}"));
-                // Persist the advanced counter before executing: if the blocklist can't be saved we
-                // must not run the command, otherwise a replay could re-trigger it after a restart.
+                info(format!("Valid data for key {key_id:X?} - challenging client for cmd {cmd} and counter {client_counter}|{server_counter:?} with {ip}"));
+                // Persist the advanced counter before replying: if the blocklist can't be saved we
+                // must not continue, otherwise a replay could re-trigger it after a restart.
                 self.update_block_list(key_id, client_data.counter)?;
-                self.send_command(CommanderData { cmd_hash: cmd, ip });
-                Ok(())
+                self.send_challenge(
+                    key_id,
+                    PendingCommand::create(src, client_counter, client_data.dst_ip, cmd, ip)?,
+                )
             }
         }
     }
@@ -79,17 +83,7 @@ impl Server {
         Ok(())
     }
 
-    pub(super) fn send_command(&self, data: CommanderData) {
-        match self.write_to_socket(data) {
-            Ok(_) => info("Successfully sent data to commander"),
-            Err(e) => error(format!(
-                "Could not send data to commander via socket {:?}: {e}",
-                self.socket_path
-            )),
-        }
-    }
-
-    pub(super) fn write_to_socket(&self, data: CommanderData) -> anyhow::Result<()> {
+    pub(super) fn write_to_socket(&self, data: CommanderData) -> anyhow::Result<UnixStream> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .with_context(|| format!("Could not connect to socket {:?}", self.socket_path))?;
         // Bound the write so a hung commander can't stall the server's single-threaded loop. The
@@ -106,6 +100,10 @@ impl Server {
         stream
             .flush()
             .with_context(|| format!("Could not flush stream for {:?}", self.socket_path))?;
-        Ok(())
+        // The result is picked up later, whenever the client asks for it.
+        stream
+            .set_nonblocking(true)
+            .with_context(|| format!("Could not set {:?} to non-blocking", self.socket_path))?;
+        Ok(stream)
     }
 }

@@ -24,20 +24,22 @@ Ruroco assumes the attacker **cannot**:
 
 ```mermaid
 flowchart TD
-    T1["Port scanning / fingerprinting"] -->|server never replies| D1["No oracle, port looks closed"]
+    T1["Port scanning / fingerprinting"] -->|no reply without the key| D1["No oracle, port looks closed"]
     T2["Eavesdropping"] -->|AES-256-GCM-SIV| D2["Plaintext confidential"]
     T3["Packet tampering / forgery"] -->|GCM auth tag| D3["Bad packets dropped, fail closed"]
     T4["Replay of a captured packet"] -->|monotonic counter + per-key floor| D4["counter <= floor rejected"]
+    T10["Captured packet sent from another address"] -->|challenge bound to IP and port| D10["No answer, no command"]
     T5["Learning what command runs"] -->|Blake2b-64 hash of name only| D5["Command string never on wire"]
     T6["Source-IP spoofing"] -->|strict mode src_ip match| D6["Real source must equal claimed IP"]
     T7["Flood / brute-force"] -->|per-IP rate limiter| D7["Throttled, bounded work"]
     T8["Bug in network parser"] -->|privilege separation| D8["Cannot run privileged commands directly"]
-    T9["Malicious self-update binary"] -->|Ed25519 verify before write| D9["Unsigned binary refused"]
+    T9["Malicious self-update binary"] -->|signed checksums verified before write| D9["Unsigned or renamed binary refused"]
 ```
 
 ### 1. Silence defeats reconnaissance
-The server sends **no response of any kind**, ever. A scanner cannot tell an open ruroco port from
-a closed one, there is no banner to fingerprint, and there is no reply packet to use as an oracle.
+The server sends **no response** to packets that are invalid, replayed or encrypted with an unknown
+key. A scanner cannot tell an open ruroco port from a closed one, there is no banner to fingerprint,
+and no oracle. Valid packets get replies of the same size, so the server is no amplifier either.
 This is an architectural invariant, not a config option.
 
 ### 2. Confidentiality and authenticity: AES-256-GCM-SIV
@@ -52,6 +54,8 @@ accepted (the "floor", in the blocklist). A packet is rejected unless its counte
 greater than the floor, so:
 
 - replaying a captured packet fails (its counter equals the floor: equal is a replay),
+- a request that never reached the server is still useless for somebody who captured it: they can not
+  answer the challenge ([Wire Protocol](./protocol.md#the-challenge-handshake)),
 - the floor is persisted (msgpack) and re-seeded to "now" on startup, so packets older than process
   start are rejected even after a restart.
 
@@ -69,8 +73,8 @@ trigger one of the operator-defined commands; it cannot inject a new one.
 
 ### 5. Source-IP binding (strict mode)
 When you pass `--ip` without `--permissive`, the server enforces that the datagram's real source IP
-matches the claimed `src_ip`. This stops an attacker from replaying or spoofing a packet to
-authorize their own address. With `--permissive` the check is relaxed deliberately, for the case
+matches the claimed `src_ip`. Without `--ip` the server uses the address that answered the
+challenge. With `--permissive` the check is relaxed deliberately, for the case
 where your packet egresses from a different IP than the one you want allowed.
 
 ### 6. Rate limiting (throttling, not security)
@@ -105,8 +109,8 @@ network capabilities the documented `ufw` commands need. See
 [Build and deploy](./build-and-deploy.md) for the exact directives.
 
 ### 8. Signed self-update
-Self-update verifies an Ed25519 signature against an embedded public key before writing any binary
-to disk. A compromised download path cannot deliver code that runs. See
+Self-update verifies the Ed25519 signature of the release's checksums against an embedded public key,
+and then the checksums, before writing any binary to disk. A compromised download path cannot deliver code that runs. See
 [Cryptography](./cryptography.md) and [client/update](../client/update.md).
 
 ## Residual risks and assumptions
@@ -116,6 +120,9 @@ to disk. A compromised download path cannot deliver code that runs. See
 - **Command safety is the operator's job.** The commander runs whatever the config says via
   `sh -c`, with `$RUROCO_IP` interpolated. Keep commands minimal and treat `$RUROCO_IP` as
   attacker-influenced input when writing them.
+- **Live relaying.** Somebody who controls the client's connection while it sends can forward all
+  messages through their own address. Without `--ip` the command then runs with that address. The
+  client only detects this if it sends from a public IPv6 address.
 - **The rate limiter is in-memory.** A restart clears it; it is a throttle, not a guarantee.
 - **Clock sanity.** The counter is a timestamp. A large backward clock jump on the client can make
   its counter lag the server's floor; `reseed` fixes this.

@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 pub(crate) mod android;
+/// how a command ended, reported from the commander to the client
+pub mod command_result;
 pub(crate) mod crypto;
 pub(crate) mod fs;
 #[cfg(any(feature = "with-client", feature = "with-commander"))]
@@ -21,7 +23,6 @@ pub(crate) use protocol::client_data;
 #[cfg(any(feature = "with-client", feature = "with-server"))]
 pub(crate) use protocol::parser as data_parser;
 
-#[cfg(any(feature = "with-server", feature = "with-commander"))]
 pub(crate) fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip {
         std::net::IpAddr::V6(v6) => {

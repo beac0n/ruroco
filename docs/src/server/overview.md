@@ -14,13 +14,11 @@ The two processes communicate over a single Unix domain socket (`ruroco.socket`)
 boundary between them. The server can write to the socket, the commander reads from it. The server
 never opens a privileged operation, and the commander never touches the network.
 
-## The never-replies invariant
+## Replies only to valid packets
 
-The protocol is strictly one-way. The server reads UDP datagrams but never sends a UDP response.
-There is no acknowledgement, no error reply, and no status returned to the client. A client that
-sends a packet learns nothing about whether it was accepted, rejected, rate limited, or replayed.
-All outcomes (success and every failure) are logged locally on the server and surfaced as
-`anyhow::Result` errors inside the receive loop, never transmitted back over the wire.
+The server replies only to packets that were encrypted with a known key and pass all checks: with a
+challenge to a request, and with a confirmation to the answer. Everything else (unknown key, replay,
+wrong IP, rate limit) is only logged locally, the sender learns nothing.
 
 ## Key invariants
 
@@ -46,14 +44,15 @@ classDiagram
         -[u8;94] client_recv_data
         -PathBuf socket_path
         -Blocklist blocklist
+        -HashMap~[u8;8],PendingCommand~ pending
         -RateLimiter rate_limiter
         +create(ConfigServer, Option~String~) Server
         +run() Result
         -run_loop_iteration(...) Result
         -check_rate_limit(IpAddr) Result
         -decrypt() Result
-        -validate_and_send_command(...) Result
-        -send_command(CommanderData)
+        -validate_and_challenge(...) Result
+        -handle_answer(...) Result
         -write_to_socket(CommanderData) Result
     }
     class ConfigServer {
@@ -155,11 +154,17 @@ sequenceDiagram
     S->>S: config.ips contains dst_ip?
     S->>S: is_source_ip_invalid(src_ip)?
     S->>B: add(key_id, counter) + save()
+    S->>C: challenge (nonce)
+    C->>S: answer (nonce)
+    S->>S: same IP and port, same nonce, within 5 s?
     S->>U: write 24-byte CommanderData (cmd_hash + ip)
+    S->>C: accepted
     U->>K: deliver 24 bytes
     K->>K: cmds[cmd_hash] -> shell string
     K->>SH: sh -c "<command>" with RUROCO_IP=<ip>
-    Note over S,C: Server never replies to the client
+    K->>S: result (1 byte)
+    C->>S: answer again
+    S->>C: finished (result)
 ```
 
 ## Validation decision tree
@@ -180,12 +185,15 @@ flowchart TD
     G -- yes --> H{strict and src_ip mismatch?}
     H -- yes --> X6[Error: Invalid source IP, drop]
     H -- no --> I[update blocklist + save]
-    I --> J[send 24-byte CommanderData to Unix socket]
+    I --> L[send challenge]
+    L --> M{answer from same address<br/>with same nonce within 5 s?}
+    M -- no --> X7[Error, drop]
+    M -- yes --> J[send 24-byte CommanderData to Unix socket]
     J --> K[Commander runs shell command]
 ```
 
 All `X*` outcomes are returned as `anyhow::Error` from `run_loop_iteration`, logged via `error(...)`,
-and the loop continues. Nothing is sent back to the client in any case.
+and the loop continues. Nothing is sent back to the client in these cases.
 
 ## Where to read next
 

@@ -9,8 +9,13 @@ use anyhow::{bail, Context};
 use openssl::version::version;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::time::Duration;
 use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SendOutcome {
+    Succeeded,
+    StillRunning,
+}
 
 #[derive(Debug)]
 pub struct Sender {
@@ -88,34 +93,29 @@ impl Sender {
     }
 
     /// Send data to the server to execute a predefined command
-    pub fn send(&mut self) -> anyhow::Result<()> {
+    pub fn send(&mut self) -> anyhow::Result<SendOutcome> {
         info(format!("Connecting to udp://{}, using {} ...", self.cmd.address, version()));
         let destination_addrs = self.get_destination_ips()?;
         info(format!("Found addresses {destination_addrs:?} for {}", self.cmd.address));
         self.send_to_destinations(&destination_addrs)
     }
 
-    /// Attempts every destination in turn instead of stopping at the first failure - e.g. a
-    /// hostname resolving to both an IPv4 and an IPv6 address should still reach the server over
-    /// whichever address family actually works, rather than giving up on IPv6 just because IPv4
-    /// failed first. Only fails if every destination did.
-    fn send_to_destinations(&mut self, destination_addrs: &[SocketAddr]) -> anyhow::Result<()> {
-        self.counter.inc()?;
+    /// Tries the destinations in turn until one of them answers.
+    fn send_to_destinations(
+        &mut self,
+        destination_addrs: &[SocketAddr],
+    ) -> anyhow::Result<SendOutcome> {
         let mut failures = Vec::new();
-        for (i, destination_addr) in destination_addrs.iter().enumerate() {
-            if i > 0 && self.cmd.send_delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(self.cmd.send_delay_ms));
-            }
-            if let Err(e) = self.send_data(*destination_addr) {
-                error(format!("Could not send to {destination_addr}: {e}"));
-                failures.push(format!("{destination_addr}: {e}"));
+        for destination_addr in destination_addrs {
+            match self.request_challenge(*destination_addr) {
+                Ok((socket, challenge)) => return self.answer_challenge(&socket, &challenge),
+                Err(e) => {
+                    error(format!("No answer from {destination_addr}: {e:#}"));
+                    failures.push(format!("{destination_addr}: {e:#}"));
+                }
             }
         }
-
-        if !destination_addrs.is_empty() && failures.len() == destination_addrs.len() {
-            bail!("Could not send to any destination: {}", failures.join("; "));
-        }
-        Ok(())
+        bail!("No server answered: {}", failures.join("; "))
     }
 
     pub(super) fn get_data_to_encrypt(
@@ -140,12 +140,15 @@ mod tests {
 
     use crate::client::config::{CliClient, SendCommand};
     use crate::client::gen::Generator;
-    use crate::client::send::Sender;
+    use crate::client::send::fake_server::{FakeServer, Step};
+    use crate::client::send::{SendOutcome, Sender};
+    use crate::common::command_result::CommandResult;
     use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
     const IP: &str = "192.168.178.123";
+    const FINISH: Step = Step::Finish(CommandResult::Succeeded);
 
     fn set_test_conf_dir() -> TempDir {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
@@ -302,124 +305,162 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_send_huge_command() {
-        let conf_dir = set_test_conf_dir();
-        let key_file = write_key_file(conf_dir.path());
-        let mut sender = Sender::create(SendCommand {
-            address: "[::ffff:127.0.0.1]:1234".to_string(),
-            key_file,
-            command: "#".repeat(6000),
-            ip: Some("::ffff:192.168.178.123".to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-
-        let result = sender.send();
-        assert!(result.is_ok(), "send_huge_command failed: {result:?}");
-    }
-
-    #[test]
-    fn test_send_ipv4() {
-        let conf_dir = set_test_conf_dir();
-        let result = send_test(&conf_dir, "127.0.0.1:1234");
-        assert!(result.is_ok(), "send_ipv4 failed: {result:?}");
-    }
-
-    #[test]
-    fn test_send_ipv6() {
-        let conf_dir = set_test_conf_dir();
-        let result = send_test(&conf_dir, "[::1]:1234");
-        assert!(result.is_ok(), "send_ipv6 failed: {result:?}");
-    }
-
-    #[test]
-    fn test_send_to_destinations_continues_after_one_fails() {
-        let conf_dir = set_test_conf_dir();
-        let key_file = write_key_file(conf_dir.path());
-        let mut sender = Sender::create(SendCommand {
-            key_file,
-            ip: Some(IP.to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-
-        // 255.255.255.255 is the broadcast address; sending to it without SO_BROADCAST reliably
-        // fails with "Permission denied" - a deterministic stand-in for "this destination is
-        // unreachable" that doesn't depend on real network conditions.
-        let unreachable: SocketAddr = "255.255.255.255:1234".parse().unwrap();
-        let reachable: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-
-        let result = sender.send_to_destinations(&[unreachable, reachable]);
-
-        assert!(result.is_ok(), "one working destination must be enough: {result:?}");
-    }
-
-    #[test]
-    fn test_all_destinations_share_one_counter() {
+    fn sender_with_key() -> (TempDir, Sender, String) {
         let conf_dir = set_test_conf_dir();
         let key_file = write_key_file(conf_dir.path());
         let key = std::fs::read_to_string(&key_file).unwrap();
-        let mut sender = Sender::create(SendCommand {
+        let sender = Sender::create(SendCommand {
             key_file,
-            ip: Some(IP.to_string()),
-            send_delay_ms: 0,
             ..Default::default()
         })
         .unwrap();
-
-        let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let destinations = [first.local_addr().unwrap(), second.local_addr().unwrap()];
-
-        sender.send_to_destinations(&destinations).unwrap();
-
-        assert_eq!(counter_of(&key, &first), counter_of(&key, &second));
+        (conf_dir, sender, key)
     }
 
-    fn counter_of(key: &str, socket: &std::net::UdpSocket) -> u128 {
-        use crate::common::client_data::ClientData;
-        use crate::common::data_parser::DataParser;
-        use crate::common::protocol::MSG_SIZE;
-        use std::time::Duration;
-
-        let mut buf = [0u8; MSG_SIZE];
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        socket.recv_from(&mut buf).unwrap();
-
-        let parser = DataParser::create(key.trim()).unwrap();
-        let (_key_id, encrypted) = DataParser::decode(&buf).unwrap();
-        let plaintext = parser.crypto_handler.decrypt(encrypted).unwrap();
-        ClientData::deserialize(plaintext).unwrap().counter
+    fn unreachable_address() -> SocketAddr {
+        // Sending to the broadcast address without SO_BROADCAST reliably fails.
+        "255.255.255.255:1234".parse().unwrap()
     }
 
     #[test]
-    fn test_send_to_destinations_fails_when_all_destinations_fail() {
-        let conf_dir = set_test_conf_dir();
-        let key_file = write_key_file(conf_dir.path());
-        let mut sender = Sender::create(SendCommand {
-            key_file,
-            ip: Some(IP.to_string()),
-            ..Default::default()
-        })
-        .unwrap();
+    fn test_send_answers_the_challenge() {
+        let (_dir, mut sender, key) = sender_with_key();
+        let server = FakeServer::start(&key, &[Step::Reply, FINISH]);
 
-        let unreachable: SocketAddr = "255.255.255.255:1234".parse().unwrap();
+        sender.send_to_destinations(&[server.address]).unwrap();
 
-        let result = sender.send_to_destinations(&[unreachable, unreachable]);
-
-        assert!(result.unwrap_err().to_string().contains("Could not send to any destination"));
+        let counters = server.finish();
+        assert_eq!(counters, vec![sender.counter.count(); 2]);
     }
 
-    fn send_test(conf_dir: &TempDir, address: &str) -> anyhow::Result<()> {
-        let key_file = write_key_file(conf_dir.path());
-        let sender = Sender::create(SendCommand {
-            address: address.to_string(),
-            key_file,
-            ip: Some(IP.to_string()),
-            ..Default::default()
-        });
-        sender?.send()
+    #[test]
+    fn test_send_waits_for_the_result() {
+        let (_dir, mut sender, key) = sender_with_key();
+        let script = [Step::Reply, Step::Reply, Step::Ignore, Step::Reply, FINISH];
+        let server = FakeServer::start(&key, &script);
+
+        let outcome = sender.send_to_destinations(&[server.address]).unwrap();
+
+        assert_eq!(outcome, SendOutcome::Succeeded);
+        assert_eq!(server.finish(), vec![sender.counter.count(); script.len()]);
+    }
+
+    #[test]
+    fn test_send_fails_if_the_command_failed() {
+        for script in [
+            &[Step::Reply, Step::Finish(CommandResult::Failed)][..],
+            &[
+                Step::Reply,
+                Step::Reply,
+                Step::Finish(CommandResult::Failed),
+            ],
+        ] {
+            let (_dir, mut sender, key) = sender_with_key();
+            let server = FakeServer::start(&key, script);
+
+            let error = sender.send_to_destinations(&[server.address]).unwrap_err();
+
+            assert!(format!("{error:#}").contains("the command failed"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn test_send_stops_waiting_for_a_long_running_command() {
+        let (_dir, mut sender, key) = sender_with_key();
+        let server = FakeServer::start(&key, &[Step::Reply; 60]);
+
+        let outcome = sender.send_to_destinations(&[server.address]).unwrap();
+
+        assert_eq!(outcome, SendOutcome::StillRunning);
+    }
+
+    #[test]
+    fn test_relayed_challenge_is_not_answered() {
+        let (_dir, mut sender, key) = sender_with_key();
+        let server = FakeServer::start(&key, &[Step::Reply, FINISH]);
+        let (socket, challenge) = sender.request_challenge(server.address).unwrap();
+
+        let own_ip = "2a02:8071::1".parse().unwrap();
+        let error = sender.answer_challenge_as(own_ip, &socket, &challenge).unwrap_err();
+
+        assert!(error.to_string().contains("was not executed"), "unexpected error: {error}");
+        assert_eq!(server.finish().len(), 1, "the server must not get an answer");
+    }
+
+    #[test]
+    fn test_challenge_with_another_address_is_answered_if_the_ip_was_given() {
+        let (_dir, mut sender, key) = sender_with_key();
+        sender.src_ip = Some(IP.parse().unwrap());
+        let server = FakeServer::start(&key, &[Step::Reply, FINISH]);
+        let (socket, challenge) = sender.request_challenge(server.address).unwrap();
+
+        let own_ip = "2a02:8071::1".parse().unwrap();
+        let outcome = sender.answer_challenge_as(own_ip, &socket, &challenge).unwrap();
+
+        assert_eq!(outcome, SendOutcome::Succeeded);
+    }
+
+    #[test]
+    fn test_send_works_for_ipv6_and_long_commands() {
+        let (_dir, mut sender, key) = sender_with_key();
+        sender.cmd.command = "#".repeat(6000);
+        let server = FakeServer::start(&key, &[Step::Reply, FINISH]);
+        let mapped = format!("[::ffff:127.0.0.1]:{}", server.address.port()).parse().unwrap();
+
+        sender.send_to_destinations(&[mapped]).unwrap();
+    }
+
+    #[test]
+    fn test_lost_packets_are_repeated() {
+        let (_dir, mut sender, key) = sender_with_key();
+        let server = FakeServer::start(&key, &[Step::Ignore, Step::Reply, Step::Ignore, FINISH]);
+
+        sender.send_to_destinations(&[server.address]).unwrap();
+
+        let counters = server.finish();
+        let first = counters[0];
+        assert_eq!(counters, vec![first, first + 1, first + 1, first + 1]);
+    }
+
+    #[test]
+    fn test_unexpected_replies_are_ignored() {
+        let (_dir, mut sender, key) = sender_with_key();
+        let server = FakeServer::start(&key, &[Step::Garbage, Step::Garbage]);
+
+        let error = sender.send_to_destinations(&[server.address]).unwrap_err().to_string();
+
+        assert!(error.contains("No server answered"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn test_next_destination_is_tried_if_the_first_does_not_answer() {
+        let (_dir, mut sender, key) = sender_with_key();
+        let server = FakeServer::start(&key, &[Step::Reply, FINISH]);
+
+        sender.send_to_destinations(&[unreachable_address(), server.address]).unwrap();
+    }
+
+    #[test]
+    fn test_unconfirmed_command_is_not_sent_to_the_next_destination() {
+        let (_dir, mut sender, key) = sender_with_key();
+        let first = FakeServer::start(&key, &[Step::Reply, Step::Ignore, Step::Ignore]);
+        let second = FakeServer::start(&key, &[Step::Reply, FINISH]);
+
+        let destinations = [first.address, second.address];
+        let error = sender.send_to_destinations(&destinations).unwrap_err().to_string();
+
+        assert!(error.contains("may have been executed"), "unexpected error: {error}");
+        assert!(second.finish().is_empty());
+    }
+
+    #[test]
+    fn test_send_fails_when_all_destinations_fail() {
+        let (_dir, mut sender, _key) = sender_with_key();
+        let destinations = [unreachable_address(), unreachable_address()];
+
+        let error = sender.send_to_destinations(&destinations).unwrap_err().to_string();
+
+        assert!(error.contains("No server answered"), "unexpected error: {error}");
     }
 
     fn get_ip_addresses(conf_dir: &TempDir, host: &str) -> Vec<SocketAddr> {
@@ -569,22 +610,5 @@ mod tests {
         })
         .unwrap();
         assert_eq!(sender.cmd.address, "127.0.0.1:80");
-    }
-
-    #[test_with::env(TEST_ONLINE)]
-    #[test]
-    fn test_send_delay_applied_for_second_ip() {
-        let conf_dir = set_test_conf_dir();
-        let key_file = write_key_file(conf_dir.path());
-        let mut sender = Sender::create(SendCommand {
-            address: "google.com:80".to_string(),
-            key_file,
-            ip: Some(IP.to_string()),
-            send_delay_ms: 1,
-            ..Default::default()
-        })
-        .unwrap();
-        // google.com resolves to both IPv4 and IPv6, so the delay path is hit for the 2nd IP
-        let _ = sender.send();
     }
 }

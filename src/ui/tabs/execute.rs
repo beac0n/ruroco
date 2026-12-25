@@ -1,5 +1,5 @@
 use crate::client::config::{get_conf_dir, SendCommand};
-use crate::client::send::Sender;
+use crate::client::send::{SendOutcome, Sender};
 use crate::common::logging::{error, info};
 use crate::ui::app::{ExecuteState, Status, StatusKey};
 use crate::ui::colors;
@@ -9,6 +9,9 @@ use crate::ui::tabs::widgets;
 use anyhow::Context;
 use eframe::egui;
 use std::io::Write;
+use std::sync::mpsc::{channel, Receiver};
+use std::thread;
+use std::time::Duration;
 use tempfile::NamedTempFile;
 
 pub(crate) fn render(
@@ -17,6 +20,10 @@ pub(crate) fn render(
     key: &str,
     ui: &mut egui::Ui,
 ) {
+    state.poll_running();
+    if state.running.is_some() {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
     let cmds = commands_list.get().to_vec();
 
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -60,7 +67,8 @@ pub(crate) fn render(
             commands_list.remove(&cmd);
         }
 
-        if let Some(cmd) = to_exec {
+        // One at a time: all commands share the counter file.
+        if let Some(cmd) = to_exec.filter(|_| state.running.is_none()) {
             exec_command(state, key, cmd);
         }
     });
@@ -83,23 +91,39 @@ fn exec_command(state: &mut ExecuteState, key: &str, cmd: CommandData) {
             ipv4: cmd.ipv4,
             ipv6: cmd.ipv6,
             key_file: key_file.path().to_path_buf(),
-            ..Default::default()
         };
 
         // key_file (a NamedTempFile) is kept alive until Sender::create has read it, then
         // dropped, which removes it from disk. The key never lives in a SendCommand field.
-        Sender::create(send_command).and_then(|mut sender| sender.send())
+        Sender::create(send_command)
     });
 
     match result {
-        Ok(_) => {
-            state.set(&cmd, Status::Ok);
+        Ok(sender) => {
+            state.set(&cmd, Status::Running);
+            state.running = Some((cmd.clone(), send_in_background(sender, cmd.name)));
         }
         Err(e) => {
-            error(format!("Error executing command '{}': {e}", cmd.name));
+            error(format!("Error executing command '{}': {e:#}", cmd.name));
             state.set(&cmd, Status::Err);
         }
     }
+}
+
+fn send_in_background(mut sender: Sender, name: String) -> Receiver<Status> {
+    let (result_sender, receiver) = channel();
+    thread::spawn(move || {
+        let status = match sender.send() {
+            Ok(SendOutcome::Succeeded) => Status::Ok,
+            Ok(SendOutcome::StillRunning) => Status::Running,
+            Err(e) => {
+                error(format!("Error executing command '{name}': {e:#}"));
+                Status::Err
+            }
+        };
+        let _ = result_sender.send(status);
+    });
+    receiver
 }
 
 /// Writes `key` to a temporary file (auto-deleted on drop) so it can be passed to `Sender::create`
@@ -118,6 +142,7 @@ fn write_key_file(key: &str) -> anyhow::Result<NamedTempFile> {
 }
 
 #[cfg(all(test, feature = "with-gui"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::ui::app::ExecuteState;
@@ -125,7 +150,6 @@ mod tests {
     use crate::ui::saved_command_list::CommandsList;
     use egui_kittest::kittest::Queryable;
     use egui_kittest::Harness;
-    use std::collections::HashMap;
 
     fn make_cmd() -> CommandData {
         CommandData {
@@ -142,9 +166,7 @@ mod tests {
     #[test]
     fn test_render_empty_list() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = ExecuteState {
-            status: HashMap::new(),
-        };
+        let mut state = ExecuteState::default();
         let mut commands_list = CommandsList::create(dir.path());
         let mut harness = Harness::new_ui(move |ui| {
             render(&mut state, &mut commands_list, "", ui);
@@ -157,9 +179,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut commands_list = CommandsList::create(dir.path());
         commands_list.add(make_cmd());
-        let mut state = ExecuteState {
-            status: HashMap::new(),
-        };
+        let mut state = ExecuteState::default();
         let mut harness = Harness::new_ui(move |ui| {
             render(&mut state, &mut commands_list, "", ui);
         });
@@ -171,12 +191,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut commands_list = CommandsList::create(dir.path());
         commands_list.add(make_cmd());
-        let state: (ExecuteState, CommandsList) = (
-            ExecuteState {
-                status: HashMap::new(),
-            },
-            commands_list,
-        );
+        let state: (ExecuteState, CommandsList) = (ExecuteState::default(), commands_list);
         let mut harness = Harness::new_ui_state(
             |ui, (st, cl): &mut (ExecuteState, CommandsList)| {
                 render(st, cl, "", ui);
@@ -194,12 +209,7 @@ mod tests {
         std::env::set_var("RUROCO_CONF_DIR", dir.path());
         let mut commands_list = CommandsList::create(dir.path());
         commands_list.add(make_cmd());
-        let state: (ExecuteState, CommandsList) = (
-            ExecuteState {
-                status: HashMap::new(),
-            },
-            commands_list,
-        );
+        let state: (ExecuteState, CommandsList) = (ExecuteState::default(), commands_list);
         let mut harness = Harness::new_ui_state(
             |ui, (st, cl): &mut (ExecuteState, CommandsList)| {
                 render(st, cl, "", ui);
@@ -216,24 +226,57 @@ mod tests {
     fn test_exec_command_empty_key_sets_err() {
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("RUROCO_CONF_DIR", dir.path());
-        let mut state = ExecuteState {
-            status: HashMap::new(),
-        };
+        let mut state = ExecuteState::default();
         let cmd = make_cmd();
         super::exec_command(&mut state, "", cmd.clone());
         assert_eq!(state.color_for(&cmd), colors::RED);
     }
 
-    #[test]
-    fn test_exec_command_with_valid_key_sets_ok() {
+    fn exec_and_wait(state: &mut ExecuteState, key: &str, cmd: &CommandData) {
+        super::exec_command(state, key, cmd.clone());
+        assert_eq!(state.color_for(cmd), colors::YELLOW);
+        for _ in 0..1000 {
+            state.poll_running();
+            if state.running.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("command did not finish");
+    }
+
+    fn setup() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("RUROCO_CONF_DIR", dir.path());
-        let key = crate::client::gen::Generator::create().unwrap().gen().unwrap();
-        let mut state = ExecuteState {
-            status: HashMap::new(),
+        (dir, crate::client::gen::Generator::create().unwrap().gen().unwrap())
+    }
+
+    #[cfg(feature = "with-server")]
+    #[test]
+    fn test_exec_command_sets_ok_when_the_command_was_successful() {
+        use crate::client::send::fake_server::{FakeServer, Step};
+        use crate::common::command_result::CommandResult;
+        let (_dir, key) = setup();
+        let server =
+            FakeServer::start(&key, &[Step::Reply, Step::Finish(CommandResult::Succeeded)]);
+        let cmd = CommandData {
+            address: server.address.to_string(),
+            ..make_cmd()
         };
-        let cmd = make_cmd();
-        super::exec_command(&mut state, &key, cmd.clone());
+        let mut state = ExecuteState::default();
+        exec_and_wait(&mut state, &key, &cmd);
         assert_eq!(state.color_for(&cmd), colors::GREEN);
+    }
+
+    #[test]
+    fn test_exec_command_sets_err_when_nobody_answers() {
+        let (_dir, key) = setup();
+        let cmd = CommandData {
+            address: "255.255.255.255:1234".into(),
+            ..make_cmd()
+        };
+        let mut state = ExecuteState::default();
+        exec_and_wait(&mut state, &key, &cmd);
+        assert_eq!(state.color_for(&cmd), colors::RED);
     }
 }

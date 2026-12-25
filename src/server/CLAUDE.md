@@ -2,7 +2,7 @@
 
 The network-facing daemon (unprivileged, `with-server`): owns the UDP socket, decrypts, validates,
 and writes to the Unix socket. All modules here are server-only: `listener.rs` (the `Server` struct
-+ run loop), `socket.rs`, `handler.rs`, `blocklist.rs`, `rate_limiter.rs`, `signal.rs`, `keys.rs`.
++ run loop), `socket.rs`, `handler.rs`, `handshake.rs`, `blocklist.rs`, `rate_limiter.rs`, `signal.rs`, `keys.rs`.
 
 This is one half of the privilege separation; the **commander** (root) is the top-level
 `src/commander/` module (separate process, separate binary, `with-commander` feature - no OpenSSL,
@@ -24,9 +24,30 @@ was accepted and executed. Don't shrink the buffer back to `MSG_SIZE`.
 Request flow: `socket.rs` receives a 94-byte datagram (supports systemd socket activation, falls
 back to binding `[::]`) -> decrypt via `CryptoHandler` -> `RateLimiter::check` (per-IP, ~1s window,
 `max_requests_per_second`, default 2) -> deserialize `ClientData` -> validate: replay (blocklist),
-`dst_ip` in config, strict src_ip match -> on success, persist the new counter and send a 24-byte
-`CommanderData` (cmd_hash[0:8] + ip[8:24]) to the commander. The commander runs the configured
-shell command with `$RUROCO_IP` set to the client IP. The server never replies.
+`dst_ip` in config, strict src_ip match -> on success, persist the new counter and reply with a
+challenge -> the matching answer arrives -> send a 24-byte `CommanderData` (cmd_hash[0:8] +
+ip[8:24]) to the commander and reply `ACCEPTED`, later `FINISHED` with the `CommandResult`. The commander runs the configured shell
+command with `$RUROCO_IP` set to the client IP.
+
+Challenge (`handshake.rs`): a request alone proves nothing about its sender, since anybody who
+captured it (and kept it from arriving) can send it from their own address and would get
+`$RUROCO_IP` set to that. The nonce is encrypted with the shared key and bound to the IP:port it
+was sent to, so only a key holder at that address can answer.
+- Reply only after full validation. A reply to anything else would tell a scanner that ruroco runs
+  here. All messages have the same size, so there is no amplification either.
+- One `PendingCommand` per key id, a newer request replaces it. This bounds memory without a sweep.
+- A repeated answer is replied to again, but never executed again. The client repeats it to ask for the
+  result, so lost packets need no extra handling, and the server only looks at the (non-blocking)
+  commander stream when asked: the run loop never waits for a command.
+- `RESULT_TIMEOUT` must stay longer than the client's, else late questions hit the rate limit.
+- `is_handshake_peer` lets answers skip the rate limit, else the default of 2 requests per second
+  would drop retries.
+- `send_from` replies from the IP the client contacted, which matters on hosts with several
+  addresses: the client's socket is connected and drops everything else. It falls back to a plain
+  `send_to` if that IP isn't local (1:1 NAT). It works on the systemd-activated socket despite
+  `RestrictAddressFamilies=AF_UNIX`, since that only restricts creating sockets.
+- Not solved here: somebody relaying all messages live through their own address. The client detects it
+  for public IPv6 addresses.
 
 Config: `ConfigServer` (the server's view of `config.toml`, in `server::config`: `ips`,
 `config_dir`, rate limit, clock skew). The commander reads the same file via its own
@@ -41,11 +62,11 @@ Gotchas:
   **Do not "harden" this by seeding to `now_nanos()`.** The counter is a *sequence*, not a
   timestamp: the client seeds it from the clock once and then only does `+1` per send, so it never
   meaningfully leaves its seed. A wall-clock floor is therefore newer than any long-installed
-  client's counter, and every packet is rejected as a replay, permanently and (the protocol being
-  unidirectional) with no client-side signal, until a manual `reseed`. That is what a fresh
+  client's counter, and every packet is rejected as a replay, permanently and (rejections being
+  silent) with no explanation on the client, until a manual `reseed`. That is what a fresh
   install, a lost blocklist, a second server, or a key added after the client's first run all look
   like. Commit 4626c19 did exactly this and had to be reverted. The cost of floor 0 is accepted
-  and deliberate: a server with no blocklist entry for a key will accept a captured packet once.
+  and deliberate: a server with no blocklist entry for a key will send a challenge for a captured packet once.
   Two clients sharing one key locking each other out is likewise **intended**, not a bug: one
   sequence per key means a second writer is indistinguishable from a replay, so key sharing fails
   loudly. Don't "fix" that either; see SECURITY.md's "One key per client".

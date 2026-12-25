@@ -149,8 +149,6 @@ pub struct SendCommand {
     pub ipv4: bool,
     #[arg(short = '6', long)]
     pub ipv6: bool,
-    #[arg(short = 'd', long, default_value = "50")]
-    pub send_delay_ms: u64,
 }
 ```
 
@@ -165,7 +163,6 @@ Field-by-field:
 | `ip` | `-i`, `--ip` | `Option<String>` | `None` | Optional source IP (or CIDR-like literal) from which the command is claimed to be sent. Parsed with `.parse()`; an unparsable value silently becomes "no source IP". |
 | `ipv4` | `-4`, `--ipv4` | `bool` | `false` | Restrict the destination to IPv4 addresses. |
 | `ipv6` | `-6`, `--ipv6` | `bool` | `false` | Restrict the destination to IPv6 addresses. |
-| `send_delay_ms` | `-d`, `--send-delay-ms` | `u64` | `50` | Milliseconds to sleep between datagrams when more than one destination IP is used (for example sending to both an IPv4 and an IPv6 address). |
 
 Notes:
 
@@ -189,7 +186,6 @@ impl Default for SendCommand {
             ip: None,
             ipv4: false,
             ipv6: false,
-            send_delay_ms: 50,
         }
     }
 }
@@ -218,7 +214,7 @@ pub(crate) struct UpdateCommand {
 
 | Field | Flags | Type | Meaning |
 | --- | --- | --- | --- |
-| `force` | `-f`, `--force` | `bool` | Force the update even when versions match. |
+| `force` | `-f`, `--force` | `bool` | Reinstall even when versions match. Never installs an older version by itself. |
 | `version` | `-v`, `--version` | `Option<String>` | Target version (for example `v0.14.2`). |
 | `bin_path` | `-b`, `--bin-path` | `Option<PathBuf>` | Directory where binaries are written. |
 | `server` | `-s`, `--server` | `bool` | Update the server-side binary instead of the client. |

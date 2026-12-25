@@ -1,13 +1,13 @@
 # Client Send Subsystem
 
-The send subsystem turns a parsed `SendCommand` into one or more encrypted UDP
-datagrams on the wire. It is split across three files:
+The send subsystem sends a parsed `SendCommand` as an encrypted UDP datagram and
+answers the challenge of the server. It is split across three files:
 
 - `src/client/send/mod.rs`: the module facade.
 - `src/client/send/core.rs`: the `Sender` struct, construction, port
   normalization, the `send` loop, and plaintext assembly.
-- `src/client/send/network.rs`: destination-IP resolution and the per-datagram
-  socket send.
+- `src/client/send/network.rs`: destination-IP resolution and the exchange with one
+  destination.
 
 ## `send/mod.rs`
 
@@ -102,12 +102,10 @@ The send loop:
 2. Resolve destinations with `self.get_destination_ips()?` (see below). This
    returns the validated, family-filtered list of `IpAddr`.
 3. Log the discovered IPs.
-4. Iterate the IPs with their index `i`. For every IP after the first
-   (`i > 0`), if `send_delay_ms > 0`, sleep `Duration::from_millis(send_delay_ms)`
-   before sending. Then call `self.send_data(*destination_ip)?`.
-
-So with both an IPv4 and an IPv6 destination, two datagrams are sent with a delay
-between them; with one destination, no delay is applied.
+4. Try the destinations in turn (`send_to_destinations`): `request_challenge`, then
+   `answer_challenge` for the first one that replies. If none replies, fail with the errors of all
+   destinations. Once a challenge was answered no other destination is tried, since the command may
+   already have been executed.
 
 ### `Sender::get_data_to_encrypt`
 
@@ -146,7 +144,7 @@ The `ClientData` plaintext layout (from `ClientData::serialize`) is exactly
 
 | Offset | Size | Field |
 | --- | --- | --- |
-| 0..1 | 1 | `version` (`PROTOCOL_VERSION` byte, currently `1`) |
+| 0..1 | 1 | `version` (`PROTOCOL_VERSION` byte, currently `0x20`) |
 | 1..9 | 8 | `cmd_hash` (Blake2b-64 of the command name, big-endian) |
 | 9..25 | 16 | `counter` (`u128`, big-endian) |
 | 25..26 | 1 | `strict` (`0` or `1`) |
@@ -182,32 +180,32 @@ pub(super) fn get_destination_ips(&self) -> anyhow::Result<Vec<IpAddr>>
 | nothing resolved | error `Could not find any IPv4 or IPv6 address for <address>` |
 
 The "undefined" rows take the first address of each available family, so a dual-
-stack hostname yields two datagrams.
+stack hostname yields two destinations, which are tried one after the other.
 
-### `Sender::send_data`
+### `Sender::request_challenge`
 
-```rust
-pub(super) fn send_data(&mut self, ip: IpAddr) -> anyhow::Result<()>
-```
+Binds a UDP socket (`0.0.0.0:0` or `[::]:0`), connects it to the destination and sends the request, at
+most twice, waiting 1 s and 2 s for a reply. Every attempt increments and persists the counter first,
+because the server rejects a counter it has already seen. Only a challenge with the counter of the
+latest request is accepted.
 
-The single-datagram path:
+### `Sender::answer_challenge`
 
-1. `self.counter.inc()?`: increment (overflow-checked) and persist the counter to
-   disk *before* building the packet. This advances the server's replay floor
-   monotonically and means every datagram, even the second one in a dual-stack
-   send, carries a strictly larger counter.
-2. Pick the bind address by family: `0.0.0.0:0` for IPv4, `[::]:0` for IPv6.
-3. Log `Connecting to <ip>...`.
-4. `self.get_data_to_encrypt(ip)?` builds the 58-byte plaintext.
-5. `self.data_parser.encode(&data_to_encrypt)?` produces the 94-byte datagram.
-6. Bind a `UdpSocket` to the bind address, `connect` to `cmd.address`, and `send`
-   the bytes. Each of the three socket calls adds the context
-   `Could not connect/send data to <address>` via `Self::socket_ctx`.
-7. Log `Sent command <command> from <bind_address> to udp://<address>`.
+Logs the client address the server sees. Without `--ip`, `check_not_relayed` compares it with the own
+address: if that is a public IPv6 address and differs, `send` fails without answering. Otherwise it
+returns the nonce as `ANSWER` and waits for `ACCEPTED` or `FINISHED`, again at most twice. Without a
+reply it fails with `may have been executed`.
 
-Note that the datagram is `connect`ed to `cmd.address` (the original, possibly
-hostname-or-literal string), while the family of the resolved `ip` only decides
-the local bind address.
+### `Sender::wait_for_result`
+
+Repeats the answer every 250 ms until the server replies with `FINISHED`, for at most 10 s. The outcome
+is `SendOutcome::Succeeded`, an error if the command was not successful, or `SendOutcome::StillRunning`
+if the time is over.
+
+### `Sender::receive`
+
+Reads packets until the expected one arrives or the time is over. Packets with a wrong size, another
+key or unexpected content are ignored, since anybody can send packets to the socket.
 
 ### `Sender::socket_ctx`
 
@@ -215,8 +213,8 @@ the local bind address.
 pub(super) fn socket_ctx<E: std::fmt::Debug>(val: E) -> String
 ```
 
-Returns `format!("Could not connect/send data to {val:?}")`, the shared context
-string for the three socket operations.
+Returns `format!("Could not connect to {val:?}")`, the shared context string for binding and
+connecting the socket.
 
 ## Packet assembly: from 58 bytes to the 94-byte datagram
 
@@ -259,15 +257,19 @@ sequenceDiagram
     R->>S: send()
     S->>N: resolve cmd.address, filter by ipv4/ipv6
     N-->>S: Vec<IpAddr> (validated)
-    loop for each destination IP (delay send_delay_ms after the first)
+    loop for each destination IP until one answers, 2 attempts each
         S->>C: inc() then persist counter (u128 big-endian)
-        S->>S: get_data_to_encrypt(ip)
-        Note over S: ClientData::create(cmd, !permissive, src_ip, dst_ip, counter)<br/>serialize -> 58 bytes
-        S->>D: encode(58-byte plaintext)
-        Note over D: AES-256-GCM-SIV encrypt -> 86-byte (IV+tag+ct)<br/>prepend 8-byte key_id -> 94-byte datagram
-        D-->>S: [u8; 94]
-        S->>K: bind 0.0.0.0:0 or [::]:0, connect(address), send(datagram)
-        Note over K: one UDP datagram, no response read
+        S->>D: encode(ClientData, 58 bytes) -> 94-byte datagram
+        S->>K: send request, wait for the challenge
     end
-    S-->>R: Ok
+    K-->>S: challenge (nonce, client IP)
+    loop until confirmed, 2 attempts
+        S->>K: send answer (nonce), wait for the confirmation
+    end
+    K-->>S: accepted
+    loop until finished, at most 10 s
+        S->>K: send answer again, wait for the result
+    end
+    K-->>S: finished (result)
+    S-->>R: outcome
 ```

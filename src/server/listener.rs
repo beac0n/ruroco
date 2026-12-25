@@ -7,10 +7,11 @@ use crate::common::data_parser::DataParser;
 use crate::common::instance_lock::InstanceLock;
 use crate::common::logging::{debug, info};
 use crate::common::normalize_ip;
-use crate::common::protocol::{KEY_ID_SIZE, MSG_SIZE, PLAINTEXT_SIZE};
+use crate::common::protocol::{ANSWER, KEY_ID_SIZE, MSG_SIZE, PLAINTEXT_SIZE};
 use crate::server::blocklist::Blocklist;
 use crate::server::config::{CliServer, ConfigServer};
 use crate::server::error_throttle::ErrorThrottle;
+use crate::server::handshake::PendingCommand;
 use crate::server::rate_limiter::RateLimiter;
 use crate::server::signal::{install_signal_handlers, shutdown_requested};
 use anyhow::{anyhow, bail, Context};
@@ -26,11 +27,12 @@ const UNSEEN_KEY_FLOOR: u128 = 0;
 pub struct Server {
     // `pub(super)` so the `impl Server` in the sibling `handler` module can reach these.
     pub(super) config: ConfigServer,
-    crypto_handlers: HashMap<[u8; KEY_ID_SIZE], CryptoHandler>,
-    socket: UdpSocket,
+    pub(super) crypto_handlers: HashMap<[u8; KEY_ID_SIZE], CryptoHandler>,
+    pub(super) socket: UdpSocket,
     client_recv_data: [u8; MSG_SIZE + 1],
     pub(super) socket_path: PathBuf,
     pub(super) blocklist: Blocklist,
+    pub(super) pending: HashMap<[u8; KEY_ID_SIZE], PendingCommand>,
     rate_limiter: RateLimiter,
     error_throttle: ErrorThrottle,
 }
@@ -53,6 +55,7 @@ impl Server {
             client_recv_data: [0u8; MSG_SIZE + 1],
             socket_path: config.get_commander_unix_socket_path(),
             blocklist,
+            pending: HashMap::new(),
             rate_limiter: RateLimiter::new(),
             config,
             error_throttle: ErrorThrottle::default(),
@@ -94,6 +97,12 @@ impl Server {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn receive_one(&mut self) -> anyhow::Result<()> {
+        let data = self.socket.recv_from(&mut self.client_recv_data);
+        self.run_loop_iteration(data)
+    }
+
     fn run_loop_iteration(
         &mut self,
         data: std::io::Result<(usize, SocketAddr)>,
@@ -104,14 +113,18 @@ impl Server {
             }
             Ok((count, src)) => {
                 debug(format!("Successfully received {count} bytes from {src}"));
-                let src_ip = normalize_ip(src.ip());
-                self.check_rate_limit(src_ip)?;
+                if !self.is_handshake_peer(src) {
+                    self.check_rate_limit(normalize_ip(src.ip()))?;
+                }
                 let received_data = *self
                     .client_recv_data
                     .first_chunk::<MSG_SIZE>()
                     .ok_or_else(|| anyhow!("Receive buffer smaller than {MSG_SIZE} bytes"))?;
                 let (key_id, plaintext) = self.decrypt(&received_data)?;
-                self.validate_and_send_command(key_id, plaintext, src_ip)
+                match plaintext[0] {
+                    ANSWER => self.handle_answer(key_id, &plaintext, src),
+                    _ => self.validate_and_challenge(key_id, plaintext, src),
+                }
             }
             Err(e) => bail!("Could not receive bytes from socket: {e}"),
         }
@@ -569,66 +582,6 @@ mod tests {
     }
 
     #[test]
-    fn test_write_to_socket_and_commander_integration() {
-        use crate::commander::{Commander, ConfigCommander, ConfigCommands};
-        use std::collections::HashMap;
-
-        let dir = tempfile::tempdir().unwrap();
-        let output_file = dir.path().join("integration_output.txt");
-        let output_path_str = output_file.to_str().unwrap().to_string();
-        let socket_dir = dir.path().to_path_buf();
-
-        let mut commands = HashMap::new();
-        commands.insert("default".to_string(), format!("touch {output_path_str}"));
-
-        let commander_dir = socket_dir.clone();
-        let cmds = commands.clone();
-        std::thread::spawn(move || {
-            Commander::create(
-                ConfigCommander {
-                    config_dir: commander_dir,
-                    allow_non_routable_ips: true,
-                    ..Default::default()
-                },
-                ConfigCommands::from_map(cmds),
-            )
-            .unwrap()
-            .run()
-        });
-
-        let socket_path = socket_dir.join("ruroco.socket");
-        for _ in 0..50 {
-            if socket_path.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert!(socket_path.exists(), "commander socket not created");
-
-        let (mut server, key) = create_server_with_key_in_dir(socket_dir).unwrap();
-        let localhost = "127.0.0.1".parse().unwrap();
-        load_encrypted_packet(
-            &mut server,
-            &key,
-            "default",
-            false,
-            Some(localhost),
-            localhost,
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-        );
-
-        assert!(server.run_loop_iteration(localhost_src(8080)).is_ok());
-        for _ in 0..100 {
-            if output_file.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(output_file.exists(), "commander did not execute the command");
-        let _ = fs::remove_file(&socket_path);
-    }
-
-    #[test]
     fn test_write_to_socket_no_listener() {
         use crate::common::ipc::CommanderData;
 
@@ -644,20 +597,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Could not connect to socket"));
-    }
-
-    #[test]
-    fn test_send_command_logs_error_on_missing_socket() {
-        use crate::common::ipc::CommanderData;
-
-        let dir = tempfile::tempdir().unwrap();
-        let (_temp_dir, mut server, _key) = create_server_with_key().unwrap();
-        server.socket_path = dir.path().join("nonexistent.socket");
-        // send_command swallows the error and logs it — must not panic
-        server.send_command(CommanderData {
-            cmd_hash: 42,
-            ip: "127.0.0.1".parse().unwrap(),
-        });
     }
 
     #[test]

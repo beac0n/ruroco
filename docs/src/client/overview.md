@@ -82,8 +82,8 @@ rules:
 - **Hashes only, never commands.** `ClientData::create` stores
   `cmd_hash: blake2b_u64(command)`. The plaintext that gets encrypted contains
   the 8-byte hash, not the command string, so the wire never carries a command name.
-- **Unidirectional.** The client only ever calls `socket.send`. It never reads a
-  response; the server never sends one.
+- **Challenge.** The client answers the challenge that belongs to its latest request and
+  ignores every other packet. `send` fails if no server answers or confirms the command.
 - **Fixed packet geometry.** The encrypted plaintext (`ClientData::serialize`) is
   exactly `PLAINTEXT_SIZE = 58` bytes. The full datagram is `MSG_SIZE = 94` bytes:
   an 8-byte key id followed by an 86-byte ciphertext block
@@ -123,7 +123,6 @@ classDiagram
         +Option~String~ ip
         +bool ipv4
         +bool ipv6
-        +u64 send_delay_ms
     }
     class Sender {
         +SendCommand cmd

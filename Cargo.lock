@@ -1669,6 +1669,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -2477,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "ruroco"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "android-activity",
  "anyhow",

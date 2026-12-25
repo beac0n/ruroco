@@ -108,9 +108,10 @@ one place it verifies a signature.
 - The release **private** key lives only in CI (the `RUROCO_SIGNING_KEY` GitHub Actions secret).
 - The matching **public** key (`keys/ruroco-release-ed25519.pub.pem`) is committed and embedded
   into the client at build time.
-- During `update`, the downloaded binary and its `.sig` are verified with
-  `verify_ed25519(public_key_pem, message, signature)` **before** anything is written to disk. A
-  missing or invalid signature aborts the update and leaves the existing binary untouched.
+- During `update`, `SHA256SUMS` and `SHA256SUMS.sig` are verified with
+  `verify_ed25519(public_key_pem, message, signature)` and the binaries with their checksum **before**
+  anything is written to disk. The file names in `SHA256SUMS` contain role and version, so an old
+  binary can not be offered as a new one. A failure leaves the existing binary untouched.
 
 This means a compromised release host or a man-in-the-middle cannot push a malicious binary: it
 would not carry a signature that validates against the embedded public key. Only releases that ship
@@ -121,7 +122,8 @@ signatures (`v0.14.0` and later) can be installed this way. Full flow in
 
 - **No asymmetric encryption of packets.** Authorization is a shared-secret problem here, so a
   symmetric AEAD is the right and simplest tool.
-- **No key exchange / handshake.** The key is provisioned out of band (you copy the same string to
-  both ends). There is nothing to negotiate, so there is nothing to downgrade or interfere with.
-- **No server response.** Because the server never replies, there is no ciphertext flowing back
-  that an attacker could use as a decryption or timing oracle.
+- **No key exchange.** The key is provisioned out of band (you copy the same string to both ends).
+  There is nothing to negotiate, so there is nothing to downgrade or interfere with. The challenge
+  only proves that the client has the key, it does not create a new one.
+- **No reply to invalid packets.** A packet that fails decryption or validation gets no reply, so
+  there is no decryption oracle.

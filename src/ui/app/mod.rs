@@ -5,7 +5,6 @@ pub(crate) use dashboard_state::{DashboardState, PasteTarget};
 pub(crate) use execute_state::{ExecuteState, Status, StatusKey};
 
 use crate::ui::saved_command_list::CommandsList;
-use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -60,9 +59,7 @@ impl RurocoApp {
                 ipv4: false,
                 ipv6: false,
             },
-            execute: ExecuteState {
-                status: HashMap::new(),
-            },
+            execute: ExecuteState::default(),
         })
     }
 }

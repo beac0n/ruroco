@@ -1,10 +1,12 @@
-use crate::ui::colors::{GRAY, GREEN, RED};
+use crate::ui::colors::{GRAY, GREEN, RED, YELLOW};
 use crate::ui::command_data::CommandData;
 use eframe::egui;
 use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Status {
+    Running,
     Ok,
     Err,
 }
@@ -32,13 +34,16 @@ impl From<&CommandData> for StatusKey {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ExecuteState {
     pub(crate) status: HashMap<StatusKey, Status>,
+    pub(crate) running: Option<(CommandData, Receiver<Status>)>,
 }
 
 impl ExecuteState {
     pub(crate) fn color_for(&self, cmd: &CommandData) -> egui::Color32 {
         match self.status.get(&StatusKey::from(cmd)) {
+            Some(Status::Running) => YELLOW,
             Some(Status::Ok) => GREEN,
             Some(Status::Err) => RED,
             _ => GRAY,
@@ -47,6 +52,20 @@ impl ExecuteState {
 
     pub(crate) fn set(&mut self, cmd: &CommandData, status: Status) {
         self.status.insert(StatusKey::from(cmd), status);
+    }
+
+    pub(crate) fn poll_running(&mut self) {
+        let Some((cmd, receiver)) = &self.running else {
+            return;
+        };
+        let status = match receiver.try_recv() {
+            Ok(status) => status,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Status::Err,
+        };
+        let cmd = cmd.clone();
+        self.running = None;
+        self.set(&cmd, status);
     }
 }
 
@@ -69,17 +88,13 @@ mod tests {
 
     #[test]
     fn test_color_gray_when_absent() {
-        let state = ExecuteState {
-            status: HashMap::new(),
-        };
+        let state = ExecuteState::default();
         assert_eq!(state.color_for(&sample()), GRAY);
     }
 
     #[test]
     fn test_color_green_on_ok() {
-        let mut state = ExecuteState {
-            status: HashMap::new(),
-        };
+        let mut state = ExecuteState::default();
         let cmd = sample();
         state.set(&cmd, Status::Ok);
         assert_eq!(state.color_for(&cmd), GREEN);
@@ -87,9 +102,7 @@ mod tests {
 
     #[test]
     fn test_color_red_on_err() {
-        let mut state = ExecuteState {
-            status: HashMap::new(),
-        };
+        let mut state = ExecuteState::default();
         let cmd = sample();
         state.set(&cmd, Status::Err);
         assert_eq!(state.color_for(&cmd), RED);

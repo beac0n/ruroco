@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-26
+
+**BREAKING: clients (including Android) and servers must be updated together. Keys and config files stay valid. See
+[Upgrading from 0.15.x](README.md#upgrading-from-015x).**
+
+### Breaking
+
+- Protocol: the server replies to a valid request with an encrypted challenge and only runs the command if the client
+  answers it from the same address. 0.15.x clients cannot talk to a 0.16.0 server and vice versa
+- Client: `send` fails if the server does not answer or if the command fails on the server. It tries the IPv4 and the IPv6
+  address of the server one after the other and stops at the first one that answers
+- Client: `send --send-delay-ms` is removed
+- Client: `update --force` no longer installs an older version, use `--version` for that
+
+### Added
+
+- Client: `send` prints the IP address the server sees, so `--ip` is no longer needed to find it out
+- Client and UI: `send` reports whether the command was successful, and why not. It waits up to 10 seconds for that
+- UI: commands run in the background, a running command is yellow
+- Release: signed `SHA256SUMS` file
+
+### Security
+
+- Server: a captured request can no longer be used to run a command from another address, e.g. to open a port for the
+  address of an attacker
+- Client: `send` stops before the command runs if the server sees another address than the public IPv6 address of the
+  client, unless `--ip` is used
+- Client: `update` verifies that binaries belong to the version and role they are published as. Before, old signed
+  binaries could be published as a new version by somebody with write access to the releases
+- Build: only the release jobs have write access to the repository
+
 ## [0.15.1] - 2026-12-25
 
 ### Changed
@@ -696,6 +727,8 @@ Refactored User Interface
 ### Added
 
 - Initial Release
+
+[0.16.0]: https://github.com/beac0n/ruroco/compare/v0.15.1..v0.16.0
 
 [0.15.1]: https://github.com/beac0n/ruroco/compare/v0.15.0..v0.15.1
 

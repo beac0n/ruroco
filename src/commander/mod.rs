@@ -13,12 +13,13 @@ pub use config::{CliCommander, ConfigCommander, ConfigCommands};
 pub use exec::run_commander;
 
 use crate::commander::config::CommandSpec;
+use crate::common::command_result::CommandResult;
 use crate::common::info;
 use crate::common::ipc::{get_commander_unix_socket_path, CommanderData, CMDR_DATA_SIZE};
 use crate::common::logging::error;
-use anyhow::{anyhow, Context};
+use anyhow::Context;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -75,15 +76,21 @@ impl Commander {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .with_context(|| format!("Could not set read timeout for {:?}", self.socket_path))?;
 
-        let msg = Commander::read(stream)?;
-        let cmdr_data: CommanderData = msg.into();
-        let cmd_hash = &cmdr_data.cmd_hash;
-        let spec =
-            self.cmds.get(cmd_hash).ok_or_else(|| anyhow!("Unknown command name: {cmd_hash}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .with_context(|| format!("Could not set write timeout for {:?}", self.socket_path))?;
 
+        let result = self.execute(Commander::read(stream)?.into());
+        stream.write_all(&[result.into()]).with_context(|| "Could not report the command result")
+    }
+
+    fn execute(&self, CommanderData { cmd_hash, ip }: CommanderData) -> CommandResult {
+        let Some(spec) = self.cmds.get(&cmd_hash) else {
+            error(format!("Unknown command name: {cmd_hash}"));
+            return CommandResult::UnknownCommand;
+        };
         info(format!("Running command ({cmd_hash}) {}", spec.cmd));
-        self.run_command(&spec.cmd, spec.timeout, cmdr_data.ip);
-        Ok(())
+        self.run_command(&spec.cmd, spec.timeout, ip)
     }
 
     fn read(stream: &mut UnixStream) -> anyhow::Result<[u8; CMDR_DATA_SIZE]> {

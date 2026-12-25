@@ -10,8 +10,9 @@ Three tabs, each a `render(state, commands_list, ui)` function dispatched from `
   `key` field, only `key_file`) - NOT `NamedTempFile::new()`, which resolves to the platform temp
   dir and would silently fail every send on Android (no writable `/tmp` in the app sandbox; see
   `get_conf_dir_android` in `client/config/mod.rs`) - builds a `SendCommand` directly from
-  `CommandData`, and calls `Sender::create(..).send()` **synchronously** (no async, so a slow send
-  blocks the UI thread), coloring the row by status.
+  `CommandData`, and calls `Sender::create(..)` on the UI thread (it resolves the conf dir, which
+  needs JNI on Android) and `send()` on a **background thread** (it waits for the server and the result of the command),
+  coloring the row by status. Only one command runs at a time: all share the counter file.
 
 Shared styling helpers live in `widgets.rs` (`bordered`, `icon_button`, `equal_buttons`,
 clipboard buttons that branch desktop vs Android).

@@ -112,7 +112,7 @@ On non-Android it returns `String::new()` unconditionally.
 
 ```rust
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Status { Ok, Err }
+pub(crate) enum Status { Ok, Err, Running }
 
 #[derive(Hash, Eq, PartialEq, Clone)]
 pub(crate) struct StatusKey { command, address, ip: String, ipv4, ipv6, permissive: bool }
@@ -132,8 +132,9 @@ Tracks the last run outcome per command for the Execute tab.
 - `StatusKey` is derived from a `CommandData`'s identifying fields (everything except `name`), so a
   command keeps its status even though `name` is recomputed/`#[serde(skip)]`. It is hashable and
   used as the `HashMap` key.
-- `color_for`: returns `GREEN` for `Status::Ok`, `RED` for `Status::Err`, and `GRAY` when the
+- `color_for`: returns `GREEN` for `Status::Ok`, `RED` for `Status::Err`, `YELLOW` for `Status::Running`, and `GRAY` when the
   command has no recorded status yet (never run this session).
+- `poll_running`: called every frame, stores the result of the background send once it arrives.
 - `set`: records a command's run result, inserting/overwriting by `StatusKey`.
 
 The status map is in-memory only; it is not persisted, so all rows start gray on a fresh launch.

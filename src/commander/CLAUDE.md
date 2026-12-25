@@ -7,7 +7,8 @@ path (`with-server` is a superset of it). It trusts the Unix socket; see the thr
 
 - `mod.rs`: the `Commander` struct + accept loop (`run` -> `run_cycle` -> `read`). Reads a 24-byte
   `CommanderData` off the Unix socket, looks the `cmd_hash` up in its `cmds` map (built from
-  `ConfigCommands`), and dispatches. Unknown hash -> error, no execution. Re-exports
+  `ConfigCommands`), and dispatches. Unknown hash -> error, no execution. Then
+  writes one `CommandResult` byte back; the output stays in the log, it may be sensitive. Re-exports
   `run_commander`, `CliCommander`, `ConfigCommands`.
 - `exec.rs`: socket lifecycle (`create_listener`, ownership/perms) and `run_command` (spawns
   `sh -c`, sets `$RUROCO_IP`, sanitizes the IP). `create_listener` first acquires a

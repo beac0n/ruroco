@@ -2,3 +2,4 @@
 # Writes outside /tmp on purpose: the commander unit sets PrivateTmp=true, so anything written to
 # /tmp would land in the commander's private tmpfs and be invisible to the test's assertions.
 default = "echo $RUROCO_IP >> /opt/ruroco_test/executed"
+failing = "false"

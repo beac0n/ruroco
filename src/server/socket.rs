@@ -1,11 +1,60 @@
 use crate::common::info;
+use crate::common::normalize_ip;
+use crate::common::protocol::serialization::serialize_ip;
 use crate::server::config::ConfigServer;
 use anyhow::{anyhow, Context};
+use nix::libc::{in6_addr, in6_pktinfo, in_addr, in_pktinfo};
+use nix::sys::socket::{sendmsg, ControlMessage, MsgFlags, SockaddrStorage};
 use std::env;
-use std::net::UdpSocket;
-use std::os::fd::{FromRawFd, RawFd};
+use std::io::IoSlice;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 
 pub(crate) use crate::common::FALLBACK_BIND_PORT;
+
+/// Replies must come from the address the client contacted, or its NAT and socket drop them.
+pub(super) fn send_from(
+    socket: &UdpSocket,
+    data: &[u8],
+    to: SocketAddr,
+    from: IpAddr,
+) -> anyhow::Result<()> {
+    let is_ipv4 = socket.local_addr().with_context(|| "Could not get local address")?.is_ipv4();
+    let to = match is_ipv4 {
+        true => SocketAddr::new(normalize_ip(to.ip()), to.port()),
+        false => to,
+    };
+    let send = |control: ControlMessage| {
+        sendmsg(
+            socket.as_raw_fd(),
+            &[IoSlice::new(data)],
+            &[control],
+            MsgFlags::empty(),
+            Some(&SockaddrStorage::from(to)),
+        )
+    };
+    let result = match (is_ipv4, from) {
+        (true, IpAddr::V4(ip)) => send(ControlMessage::Ipv4PacketInfo(&in_pktinfo {
+            ipi_ifindex: 0,
+            ipi_spec_dst: in_addr {
+                s_addr: u32::from_ne_bytes(ip.octets()),
+            },
+            ipi_addr: in_addr { s_addr: 0 },
+        })),
+        (false, ip) => send(ControlMessage::Ipv6PacketInfo(&in6_pktinfo {
+            ipi6_addr: in6_addr {
+                s6_addr: serialize_ip(&ip),
+            },
+            ipi6_ifindex: 0,
+        })),
+        (true, IpAddr::V6(_)) => Err(nix::errno::Errno::EINVAL),
+    };
+    // A public address that is translated to a private one in front of the server is not local.
+    if result.is_err() {
+        socket.send_to(data, to).with_context(|| format!("Could not send to {to}"))?;
+    }
+    Ok(())
+}
 
 impl ConfigServer {
     #[allow(unsafe_code)]

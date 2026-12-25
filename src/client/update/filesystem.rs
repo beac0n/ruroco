@@ -20,7 +20,7 @@ impl Updater {
         Ok(NamedTempFile::new_in(path).is_ok())
     }
 
-    fn download_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+    pub(super) fn download_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
         let reader = crate::client::update::http_agent()
             .get(url)
             .call()

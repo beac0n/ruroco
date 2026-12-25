@@ -1,7 +1,7 @@
 # Wire Protocol
 
-The protocol is intentionally tiny and **fixed-size**. Every packet on the wire is exactly
-94 bytes. There is no length prefix and no negotiation. A single version byte rides inside the
+The protocol is intentionally tiny and **fixed-size**. Every packet on the wire, in both
+directions, is exactly 94 bytes. There is no length prefix and no negotiation. A single version byte rides inside the
 authenticated plaintext (it is not visible on the wire), and otherwise there is no structure for an
 observer to exploit. This keeps the parser trivial.
 
@@ -43,8 +43,8 @@ flowchart LR
 
 The framing is done in `src/common/protocol/parser.rs`:
 
-- **encode** (client): `encrypt(plaintext)` then prepend `key_id`.
-- **decode** (server): split `[0..8]` as `key_id` and `[8..94]` as the ciphertext blob.
+- **encode**: `encrypt(plaintext)` then prepend `key_id`.
+- **decode**: split `[0..8]` as `key_id` and `[8..94]` as the ciphertext blob.
 
 ## The 58-byte plaintext: `ClientData`
 
@@ -66,7 +66,7 @@ flowchart LR
 
 | Field | Bytes | Type | Meaning |
 | --- | --- | --- | --- |
-| `version` | `[0]` | `u8` | `PROTOCOL_VERSION` (currently `1`). Authenticated; checked after the GCM tag verifies. |
+| `version` | `[0]` | `u8` | `PROTOCOL_VERSION` (currently `0x20`). Authenticated; checked after the GCM tag verifies. |
 | `cmd_hash` | `[1:9]` | `u64` | Blake2b-64 hash of the command *name*. The name itself is never sent. |
 | `counter` | `[9:25]` | `u128` | Monotonic nanosecond timestamp. Drives replay protection. |
 | `strict` | `[25]` | `bool` | `1` means enforce source-IP match. It is `!permissive` from the CLI. |
@@ -90,11 +90,30 @@ client says "I did not claim a source IP".
 So:
 
 - Default (`strict = true`, no `--ip`): no `src_ip` is claimed, so the strict check passes
-  trivially; the firewall command sees the real source IP via `$RUROCO_IP`.
+  trivially; the firewall command sees the real source IP via `$RUROCO_IP`. The challenge proves that a holder
+  of the key is reachable at this address.
 - `--ip X` without `--permissive`: the server enforces that the real source IP equals `X`. This
   defends against an attacker spoofing your source address.
 - `--ip X --permissive`: the server accepts the packet from any source and uses `X` downstream.
   Useful when the packet egresses from a different IP than the one you want authorized.
+
+## The challenge: `Handshake`
+
+The messages after the request share one 58-byte layout (`src/common/protocol/handshake.rs`):
+
+| Field | Bytes | Meaning |
+| --- | --- | --- |
+| type | `[0]` | `0x21` challenge (server), `0x22` answer (client), `0x23` accepted (server), `0x24` finished (server) |
+| counter | `[1:17]` | The counter of the request this belongs to. |
+| nonce | `[17:33]` | 16 random bytes, chosen by the server for each challenge. |
+| client IP | `[33:49]` | The address the server sees. The client prints it. |
+| result | `[49]` | `CommandResult`, only for `0x24`, else zero. |
+| padding | `[50:58]` | Zeros. |
+
+The first byte also separates these messages from a request (`0x20`), so none can be reflected as
+another one. The server only sends a challenge after the request passed all checks, and only runs the
+command after the answer arrived from the same IP and port within 5 seconds. The client repeats the
+answer to ask for the result: `0x23` means that the command is still running.
 
 ## Serialization and round-trip
 

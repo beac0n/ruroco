@@ -1,7 +1,7 @@
 # common/protocol/
 
-The wire protocol implementation. Four files: `constants.rs` (the fixed sizes), `client_data.rs`
-(the plaintext struct and its (de)serialization), `parser.rs` (framing: prepend/strip the key_id
+The wire protocol implementation. Five files: `constants.rs` (the fixed sizes and message types), `client_data.rs`
+(the plaintext of the request), `handshake.rs` (the plaintext of the messages after it), `parser.rs` (framing: prepend/strip the key_id
 and call crypto), and `serialization.rs` (IP to 16 bytes and back). The conceptual layout is in
 [Wire Protocol](../architecture/protocol.md); this is the file-by-file reference.
 
@@ -17,11 +17,12 @@ pub(crate) const KEY_ID_SIZE: usize     = 8;  // cleartext key selector
 pub(crate) const MSG_SIZE: usize        = KEY_ID_SIZE + CIPHERTEXT_SIZE; // = 94, the datagram
 ```
 
-`mod.rs` re-exports all four for use across the crate.
+`mod.rs` re-exports them for use across the crate, together with the message types
+(`PROTOCOL_VERSION`, `CHALLENGE`, `ANSWER`, `ACCEPTED`, `FINISHED`) and `NONCE_SIZE`.
 
 ## client_data.rs
 
-Defines the plaintext payload and the only struct that crosses the encryption boundary.
+Defines the plaintext of the request.
 
 ```rust
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
@@ -43,7 +44,7 @@ pub(crate) struct ClientData {
 
   | Field | Offset | Encoding |
   | --- | --- | --- |
-  | `version` | `[0]` | `PROTOCOL_VERSION` byte (currently `1`) |
+  | `version` | `[0]` | `PROTOCOL_VERSION` byte (currently `0x20`) |
   | `cmd_hash` | `[1:9]` | `u64` big-endian |
   | `counter` | `[9:25]` | `u128` big-endian |
   | `strict` | `[25]` | `1` or `0` |
@@ -68,10 +69,17 @@ pub(crate) struct ClientData {
 cross-feature round-trip test asserting `create -> serialize -> deserialize` reproduces the
 original struct including the Blake2b hash of the command name.
 
+## handshake.rs
+
+`Handshake { kind, counter, nonce, client_ip }` is the plaintext of the challenge, the answer and the
+confirmation. `challenge(counter, client_ip)` (server) creates one with a random nonce, `with_kind`
+turns it into the other two. `serialize`/`deserialize` are used on both sides, the layout is in
+[Wire Protocol](../architecture/protocol.md#the-challenge-handshake).
+
 ## parser.rs
 
-`DataParser` handles framing: turning the encrypted blob into the 94-byte datagram and back. It
-owns a `CryptoHandler` on the client.
+`DataParser` handles framing: turning the encrypted blob into the 94-byte datagram and back. The
+client creates it from its key.
 
 ```rust
 pub(crate) struct DataParser {
@@ -80,7 +88,7 @@ pub(crate) struct DataParser {
 }
 ```
 
-### encode (with-client)
+### encode
 
 ```rust
 pub(crate) fn create(key_string: &str) -> Result<Self>
@@ -89,9 +97,10 @@ pub(crate) fn encode(&self, data: &[u8; 58]) -> Result<[u8; 94]>
 
 `create` builds the inner `CryptoHandler` from the key string. `encode` encrypts the 58-byte
 plaintext into the 86-byte blob, then prepends the handler's 8-byte `id`, producing the final
-94-byte message.
+94-byte message. `encode_with(&CryptoHandler, data)` does the same with a given handler, the server
+uses it for its replies.
 
-### decode (with-server)
+### decode
 
 ```rust
 pub(crate) fn decode(data: &[u8; 94])
@@ -109,14 +118,13 @@ IP-to-bytes conversion. `IP_SIZE = 16`.
 
 ```rust
 pub(crate) fn serialize_ip(ip: &IpAddr) -> [u8; 16]
-#[cfg(feature = "with-server")]
 pub(crate) fn deserialize_ip(data: [u8; 16]) -> IpAddr
 ```
 
 - **`serialize_ip`**: IPv4 addresses are converted to their IPv6-mapped form
   (`to_ipv6_mapped().octets()`); IPv6 addresses are taken as-is. Either way the result is 16 bytes,
   which is why both IP fields in `ClientData` are fixed 16-byte slots.
-- **`deserialize_ip`** (server only): reconstructs an `Ipv6Addr` from the 16 bytes and runs it
+- **`deserialize_ip`**: reconstructs an `Ipv6Addr` from the 16 bytes and runs it
   through `normalize_ip`, so an IPv6-mapped IPv4 comes back out as a clean `IpAddr::V4`.
 
 This pairing is why the protocol can carry IPv4 and IPv6 uniformly in the same fixed layout, and
@@ -125,7 +133,7 @@ why the server always compares and exposes normalized addresses.
 ## Gotchas
 
 - The protocol carries a **version byte** at plaintext offset `[0]` (`PROTOCOL_VERSION`, currently
-  `1`). It lives inside the authenticated plaintext and is checked only after the GCM tag verifies,
+  `0x20`). It lives inside the authenticated plaintext and is checked only after the GCM tag verifies,
   so it cannot be tampered with on the wire. Compatibility otherwise relies on never changing the
   sizes or field order. The constants file is the contract.
 - `decode` returns borrowed slices into the input datagram; the server must keep that buffer alive

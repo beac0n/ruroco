@@ -652,66 +652,178 @@ fn test_update_no_force_version_matches_skips_network() {
     assert!(updater.update().is_ok());
 }
 
-#[test]
-fn test_update_verifies_all_targets_before_swapping_any() {
+type Files = Vec<(String, Vec<u8>)>;
+
+/// Serves a fake GitHub releases API with a single release that contains `files`.
+fn serve_release(tag: &str, files: Files) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let assets: Vec<GithubApiAsset> =
+        files.iter().map(|(name, _)| make_asset(name, &format!("{base}/{name}"))).collect();
+    let assets = to_json(&assets);
+    let api = format!(r#"[{{"tag_name":"{tag}","assets":{assets}}}]"#).into_bytes();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buffer = [0u8; 1024];
+            let count = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+            let path = request.split(' ').nth(1).unwrap().trim_start_matches('/');
+            let body = files.iter().find(|(name, _)| name == path).map_or(&api, |(_, body)| body);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    format!("{base}/releases")
+}
+
+fn to_json(assets: &[GithubApiAsset]) -> String {
+    let assets: Vec<String> = assets
+        .iter()
+        .map(|a| {
+            format!(
+                r#"{{"name":"{}","browser_download_url":"{}"}}"#,
+                a.name, a.browser_download_url
+            )
+        })
+        .collect();
+    format!("[{}]", assets.join(","))
+}
+
+fn asset_name(prefix: &str, tag: &str) -> String {
+    format!("{prefix}-{tag}-{}-{}", env::consts::ARCH, env::consts::OS)
+}
+
+/// The files the release workflow uploads: binaries, their signatures and signed checksums.
+fn release_files(key: &PKey<Private>, tag: &str) -> Files {
+    let binaries: Files = ["client", "client-ui"]
+        .map(|prefix| (asset_name(prefix, tag), format!("{prefix} {tag}").into_bytes()))
+        .to_vec();
+    let checksums: String = binaries
+        .iter()
+        .map(|(name, body)| {
+            let checksum: String =
+                openssl::sha::sha256(body).iter().map(|b| format!("{b:02x}")).collect();
+            format!("{checksum}  {name}\n")
+        })
+        .collect();
+    let mut files = binaries;
+    files.push(("SHA256SUMS".to_string(), checksums.into_bytes()));
+    let signatures: Files =
+        files.iter().map(|(name, body)| (format!("{name}.sig"), sign_bytes(key, body))).collect();
+    files.extend(signatures);
+    files
+}
+
+struct UpdateResult {
+    result: anyhow::Result<()>,
+    client: Vec<u8>,
+    client_ui: Vec<u8>,
+}
+
+impl UpdateResult {
+    fn assert_rejected(&self, expected: &str) {
+        let error = format!("{:#}", self.result.as_ref().unwrap_err());
+        assert!(error.contains(expected), "unexpected error: {error}");
+        assert_eq!(self.client, b"old-client");
+        assert_eq!(self.client_ui, b"old-client-ui");
+    }
+}
+
+fn update_from(
+    public_key_pem: Vec<u8>,
+    tag: &str,
+    files: Files,
+    version: Option<&str>,
+) -> UpdateResult {
     use crate::client::update::{CLIENT_BIN_NAME, CLIENT_UI_BIN_NAME};
-    use std::env::consts::{ARCH, OS};
-
-    let (pub_pem, key) = test_keypair();
-    let tag = "v9.9.9";
-
-    // client: valid content + matching signature.
-    let client_content = b"new-client".to_vec();
-    let client_sig = sign_bytes(&key, &client_content);
-    // client-ui: signature does not match its content, so verification fails.
-    let ui_content = b"new-client-ui".to_vec();
-    let ui_sig = sign_bytes(&key, b"some-other-bytes");
-
-    let (client_bin_port, client_bin_handle) = serve_payload(client_content);
-    let (client_sig_port, client_sig_handle) = serve_payload(client_sig);
-    let (ui_bin_port, ui_bin_handle) = serve_payload(ui_content);
-    let (ui_sig_port, ui_sig_handle) = serve_payload(ui_sig);
-
-    let client_bin_name = format!("client-{tag}-{ARCH}-{OS}");
-    let ui_bin_name = format!("client-ui-{tag}-{ARCH}-{OS}");
-    let api_json = format!(
-        r#"[{{"tag_name":"{tag}","assets":[
-            {{"name":"{client_bin_name}","browser_download_url":"http://127.0.0.1:{client_bin_port}/bin"}},
-            {{"name":"{client_bin_name}.sig","browser_download_url":"http://127.0.0.1:{client_sig_port}/sig"}},
-            {{"name":"{ui_bin_name}","browser_download_url":"http://127.0.0.1:{ui_bin_port}/bin"}},
-            {{"name":"{ui_bin_name}.sig","browser_download_url":"http://127.0.0.1:{ui_sig_port}/sig"}}
-        ]}}]"#
-    );
-    let (api_port, api_handle) = serve_payload(api_json.into_bytes());
-
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(CLIENT_BIN_NAME), b"old-client").unwrap();
     fs::write(dir.path().join(CLIENT_UI_BIN_NAME), b"old-client-ui").unwrap();
-
     let updater = Updater {
         force: true,
-        version: None,
+        version: version.map(str::to_string),
         bin_path: dir.path().to_path_buf(),
         server: false,
-        public_key_pem: pub_pem,
-        releases_url: format!("http://127.0.0.1:{api_port}/releases"),
+        public_key_pem,
+        releases_url: serve_release(tag, files),
     };
-
     let result = updater.update();
+    UpdateResult {
+        result,
+        client: fs::read(dir.path().join(CLIENT_BIN_NAME)).unwrap(),
+        client_ui: fs::read(dir.path().join(CLIENT_UI_BIN_NAME)).unwrap(),
+    }
+}
 
-    api_handle.join().unwrap();
-    client_bin_handle.join().unwrap();
-    client_sig_handle.join().unwrap();
-    ui_bin_handle.join().unwrap();
-    ui_sig_handle.join().unwrap();
+#[test]
+fn test_update_installs_a_signed_release() {
+    let (pub_pem, key) = test_keypair();
+    let update = update_from(pub_pem, "v9.9.9", release_files(&key, "v9.9.9"), None);
+    update.result.unwrap();
+    assert_eq!(update.client, b"client v9.9.9");
+    assert_eq!(update.client_ui, b"client-ui v9.9.9");
+}
 
-    assert!(result.unwrap_err().to_string().contains("Signature verification failed"));
-    // client's signature verified fine, but client-ui's did not: neither must be swapped in, since
-    // every target is verified before any of them is written to disk.
-    assert_eq!(fs::read(dir.path().join(CLIENT_BIN_NAME)).unwrap(), b"old-client");
-    assert_eq!(fs::read(dir.path().join(CLIENT_UI_BIN_NAME)).unwrap(), b"old-client-ui");
-    assert!(!dir.path().join(format!("{CLIENT_BIN_NAME}.old")).exists());
-    assert!(!dir.path().join(format!("{CLIENT_UI_BIN_NAME}.old")).exists());
+#[test]
+fn test_update_rejects_an_old_release_published_under_a_new_version() {
+    let (pub_pem, key) = test_keypair();
+    let files = release_files(&key, "v0.16.0")
+        .into_iter()
+        .map(|(name, body)| (name.replace("v0.16.0", "v99.0.0"), body))
+        .collect();
+    let update = update_from(pub_pem, "v99.0.0", files, None);
+    update.assert_rejected("is not part of the signed release");
+}
+
+#[test]
+fn test_update_rejects_a_release_without_checksums() {
+    let (pub_pem, key) = test_keypair();
+    let mut files = release_files(&key, "v99.0.0");
+    files.retain(|(name, _)| !name.starts_with("SHA256SUMS"));
+    let update = update_from(pub_pem.clone(), "v99.0.0", files.clone(), None);
+    update.assert_rejected("Could not find SHA256SUMS");
+    let update = update_from(pub_pem, "v99.0.0", files, Some("v99.0.0"));
+    update.assert_rejected("Could not find SHA256SUMS");
+}
+
+#[test]
+fn test_update_rejects_checksums_signed_with_another_key() {
+    let (pub_pem, _key) = test_keypair();
+    let (_, other_key) = test_keypair();
+    let update = update_from(pub_pem, "v9.9.9", release_files(&other_key, "v9.9.9"), None);
+    update.assert_rejected("Signature verification failed for SHA256SUMS");
+}
+
+#[test]
+fn test_update_verifies_all_targets_before_swapping_any() {
+    let (pub_pem, key) = test_keypair();
+    let mut files = release_files(&key, "v9.9.9");
+    let client = files[0].1.clone();
+    files[1].1 = client;
+    let update = update_from(pub_pem, "v9.9.9", files, None);
+    update.assert_rejected("Checksum of client-ui-v9.9.9");
+}
+
+#[test]
+fn test_update_refuses_implicit_downgrade_even_with_force() {
+    let (pub_pem, key) = test_keypair();
+    let update = update_from(pub_pem, "v0.0.1", release_files(&key, "v0.0.1"), None);
+    update.assert_rejected("Refusing to downgrade");
+}
+
+#[test]
+fn test_update_to_an_explicit_version_from_before_the_checksums() {
+    let (pub_pem, key) = test_keypair();
+    let mut files = release_files(&key, "v0.15.1");
+    files.retain(|(name, _)| !name.starts_with("SHA256SUMS"));
+    let update = update_from(pub_pem, "v0.15.1", files, Some("v0.15.1"));
+    update.result.unwrap();
+    assert_eq!(update.client, b"client v0.15.1");
 }
 
 #[test]

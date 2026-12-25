@@ -122,6 +122,22 @@ send() { # <key file> [client args...]
     "$CLIENT" send -a "127.0.0.1:$UDP_PORT" -k "$key" "$@" >/dev/null
 }
 
+send_unanswered() { # <key file> [client args...]
+    if send "$@" 2>/dev/null; then echo "the server must not answer" >&2; return 1; fi
+}
+
+send_failing() { # <expected message> <key file> [client args...]
+    local expected="$1" output
+    shift
+    sleep 1
+    LOG_SINCE="$(vm "date '+%F %T'")"
+    if output="$("$CLIENT" send -a "127.0.0.1:$UDP_PORT" -k "$@" 2>&1)"; then
+        echo "send must fail" >&2
+        return 1
+    fi
+    grep -qF "$expected" <<<"$output" || { echo "unexpected output: $output" >&2; return 1; }
+}
+
 expect_executions() {
     local actual
     for _ in $(seq 20); do
@@ -147,34 +163,39 @@ expect_executions 1
 
 echo "TEST a replayed counter is rejected"
 cp "$RUROCO_CONF_DIR/counter" "$WORK_DIR/counter"
-send "$WORK_DIR/ruroco.key"
-expect_executions 2
+for _ in 1 2 3; do send "$WORK_DIR/ruroco.key"; done # more than the client's attempts per send
+expect_executions 4
 cp "$WORK_DIR/counter" "$RUROCO_CONF_DIR/counter"
-send "$WORK_DIR/ruroco.key"
+send_unanswered "$WORK_DIR/ruroco.key"
 wait_for_log "is on blocklist"
-expect_executions 2
+expect_executions 4
 
 echo "TEST the replay protection survives a restart"
 restart_server
 cp "$WORK_DIR/counter" "$RUROCO_CONF_DIR/counter"
-send "$WORK_DIR/ruroco.key"
+send_unanswered "$WORK_DIR/ruroco.key"
 wait_for_log "is on blocklist"
-expect_executions 2
+expect_executions 4
 
 echo "TEST an unknown key is rejected"
 restart_server
-send "$WORK_DIR/unknown.key"
+send_unanswered "$WORK_DIR/unknown.key"
 wait_for_log "Could not find key for id"
-expect_executions 2
+expect_executions 4
 
 echo "TEST an unknown command is not executed"
-send "$WORK_DIR/ruroco.key" -c does_not_exist
+send_failing "no command with this name" "$WORK_DIR/ruroco.key" -c does_not_exist
 wait_for_log "Unknown command name"
-expect_executions 2
+expect_executions 4
+
+echo "TEST a failing command is reported to the client"
+send_failing "the command failed" "$WORK_DIR/ruroco.key" -c failing
+wait_for_log "Execution was not successful"
 
 echo "TEST the server still works afterwards"
+"$CLIENT" reseed >/dev/null
 send "$WORK_DIR/ruroco.key"
-expect_executions 3
+expect_executions 5
 vm "systemctl is-active --quiet ruroco.service ruroco-commander.service"
 
 echo "all end to end tests passed"
