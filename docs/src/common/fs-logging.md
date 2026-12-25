@@ -85,7 +85,7 @@ pub(crate) fn error(msg: impl std::fmt::Display)  // stderr, red "ERROR"
   `info("literal")`. The project convention is to **never** write `info(&format!(...))`: borrowing a
   temporary is unnecessary and reads worse.
 - `info` prints to stdout, `error` to stderr, each prefixed with a UTC timestamp formatted as
-  `%Y-%m-%dT%H:%M:%SZ` (via `chrono::Utc`) and an ANSI-colored level tag.
+  `%Y-%m-%dT%H:%M:%S.mmmZ` (UTC, `std` only) and an ANSI-colored level tag.
 - There are no levels beyond info/error and no filtering. Output goes to the process's standard
   streams, which under systemd means it lands in the journal for both the server and commander
   services.

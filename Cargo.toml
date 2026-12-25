@@ -14,7 +14,6 @@ anyhow = "=1.0.103"
 base64 = "=0.22.1"
 blake2 = "=0.10.6"
 zeroize = { version = "=1.8.2", features = ["derive"] }
-chrono = { version = "=0.4.44", features = ["clock"] }
 clap = { version = "=4.6.1", features = ["derive", "string"] }
 openssl = { version = "=0.10.80", optional = true }
 nix = { version = "=0.31.3", features = ["user", "signal", "fs"] }
