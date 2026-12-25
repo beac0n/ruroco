@@ -52,7 +52,7 @@ The `Makefile` is the source of truth for commands. The ones you use most:
 | `make check` | `cargo check --locked` and `cargo check --locked --no-default-features` |
 | `make format` | `cargo fmt` only |
 | `make lint_fix` | `clippy -D warnings`, then `cargo fix` |
-| `make coverage` | `cargo tarpaulin` (llvm engine), xml + html output |
+| `make coverage` | `cargo llvm-cov` with nextest: `cobertura.xml` and `target/llvm-cov/html` |
 | `make release` | `release_android` + `release_linux` |
 | `make release_linux` | release build of all binaries (client/server/ui add `with-vendored-openssl` for static OpenSSL; commander uses `with-commander`, no OpenSSL) |
 | `make gen_signing_key` | generate the Ed25519 release signing keypair (one-time) |

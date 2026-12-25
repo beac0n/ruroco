@@ -56,7 +56,10 @@ release_android:
 	nix-shell nix/android.nix --pure --run ./scripts/release_android.sh
 
 coverage:
-	export TEST_ONLINE=1; cargo tarpaulin --features with-client,with-server,with-gui,testing --timeout 360 --engine llvm --out xml --out html
+	command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --locked
+	rustup component add llvm-tools
+	export TEST_ONLINE=1; cargo llvm-cov nextest --features with-client,with-server,with-gui,testing --cobertura --output-path cobertura.xml
+	cargo llvm-cov report --html
 
 test:
 	export TEST_ONLINE=1; cargo nextest run --features with-client,with-server,with-gui,testing

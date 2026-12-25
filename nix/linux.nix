@@ -14,7 +14,6 @@ pkgs.mkShell {
     perl
     upx
     cargo-nextest
-    cargo-tarpaulin
     clippy
     rustfmt
     fontconfig
