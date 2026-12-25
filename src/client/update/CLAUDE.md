@@ -53,3 +53,6 @@ Tests: `Updater` exposes overridable `public_key_pem` and `releases_url` fields 
 generated keypair and a local HTTP server instead of hitting GitHub. Network-dependent tests are
 gated behind `#[test_with::env(TEST_ONLINE)]`. The test module lives in the sibling `mod_tests.rs`
 (loaded via `#[path]`), not inline in `mod.rs`.
+
+`client::tests::test_update` passes `--force`: without it the downgrade guard fails the test (and thereby the release
+job) whenever `Cargo.toml` is bumped before the matching GitHub release exists.

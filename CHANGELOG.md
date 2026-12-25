@@ -5,6 +5,68 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-25
+
+**BREAKING: 0.15.0 is a breaking release. Clients and servers must be updated together, and existing server configs must
+be changed by hand. See [Upgrading from 0.14.x](README.md#upgrading-from-014x).**
+
+### Breaking
+
+- Protocol: packets are encrypted with AES-256-GCM-SIV instead of AES-256-GCM and carry a version byte (94 instead of 93
+  bytes). 0.14.x clients, including Android, cannot talk to a 0.15.0 server and vice versa. Existing keys stay valid
+- Commander: commands moved from the `[commands]` section of `config.toml` to a separate, root-only
+  `/etc/ruroco/commands.toml`. The commander does not start without it
+- Server: `blocklist.msgpck` files written by 0.14.x can not be read, the server does not start while it is pointed at one
+- Server: the shipped systemd units are stricter, `/etc/ruroco` is read-only for the server. `config.toml` needs the new
+  `blocklist_dir` and `socket_dir` options to match them
+- Commander: commands are not executed for non-routable client IPs (loopback, private, link-local, ...) unless
+  `allow_non_routable_ips = true` is set in `config.toml`. This affects LAN setups
+- Commander: commands are killed after 30 seconds, including their child processes. Use
+  `name = { cmd = "...", timeout_sec = 120 }` for longer ones
+- Commander: an empty `socket_user` or `socket_group` is rejected
+- Client: `send --key <KEY>` is replaced by `send --key-file <PATH>`; `-k` now expects a path as well
+- Client: invalid, unspecified and multicast `--ip` values are rejected instead of ignored
+- Client: `wizard --force` is removed
+- Build: OpenSSL 3.2 or newer is required
+
+### Added
+
+- Server: global rate limit across all source IPs (`max_requests_per_second_global`)
+- Server: `max_clock_skew_seconds` limits how far in the future a counter may be
+- Server/Commander: instance locks prevent two servers sharing a blocklist and a second commander stealing the socket
+- Client: `update` refuses implicit downgrades, skips prereleases, limits the download size and uses timeouts
+- Tests: fuzzing of the server's packet parsing
+- Tests: end-to-end tests run against a server in a throwaway QEMU VM instead of changing the host system
+- Docs: architecture and code documentation in `docs/`
+
+### Changed
+
+- Client: `update` verifies all binaries before replacing any of them, and rolls back if replacing one fails
+- Client: `send` tries every destination instead of stopping at the first failure
+- Client: `wizard` restarts the services, sets restrictive file permissions and does not start a server without a key
+- Common: log timestamps contain milliseconds, colors are only used on terminals
+- Build: release binaries contain debug symbols
+
+### Fixed
+
+- Server: a key is no longer locked out by a single packet with a counter far in the future
+- Server: clients with an old counter are no longer rejected by a server that does not know their key yet
+- Server: oversized packets are rejected instead of truncated
+- Server: a flood of invalid packets no longer floods the log
+- Server/Commander: a hung peer on the Unix socket no longer blocks the other side
+- fail2ban: the shipped filter matches ruroco's log lines again
+- Android: a manually typed key is saved
+- UI: whitespace in command names and blank config lines no longer create broken commands
+
+### Security
+
+- Commander: close a race when setting the socket permissions, and create command output files with mode 0600
+- Commander: IPv6 addresses that embed a non-routable IPv4 address are recognized as non-routable
+- Common: harden atomic file writes against symlinks and too permissive modes
+- Client/Server: keys are zeroized in memory
+- Dependencies: update `rustls`, `serde_json`, `url`, `webbrowser` and `webpki-roots` because of security advisories,
+  replace the unmaintained `chrono`
+
 ## [0.14.2] - 2026-05-30
 
 ### Added
@@ -623,6 +685,8 @@ Refactored User Interface
 ### Added
 
 - Initial Release
+
+[0.15.0]: https://github.com/beac0n/ruroco/compare/v0.14.2..v0.15.0
 
 [0.14.2]: https://github.com/beac0n/ruroco/compare/v0.14.1..v0.14.2
 

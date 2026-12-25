@@ -30,6 +30,7 @@ picks from existing commands.
   - [Client UI](#client-ui)
   - [Server](#server)
   - [Android](#android)
+  - [Upgrading from 0.14.x](#upgrading-from-014x)
 - [Security](#security)
 - [Client UI usage](#client-ui-usage)
 - [Client usage](#client-usage)
@@ -129,6 +130,43 @@ sudo ~/.local/bin/ruroco-client wizard
 ### Android
 
 See `nix/android.nix`, `scripts/dev_ui_android.sh` and `scripts/release_android.sh`
+
+### Upgrading from 0.14.x
+
+0.15.0 is not compatible with 0.14.x, see the [changelog](CHANGELOG.md) for all breaking changes. Update the server and
+all clients (including Android) together. Existing keys stay valid.
+
+On every client, run `ruroco-client update` and replace `send --key <KEY>` with `send --key-file <PATH>` in your scripts.
+
+On the server:
+
+1. update the client, back up the config and run the new wizard, which installs the new binaries and systemd units. It
+   keeps your `config.toml`, so the server does not work until you finish the next steps
+
+   ```shell
+   ruroco-client update
+   sudo cp -a /etc/ruroco /root/ruroco-backup
+   sudo ~/.local/bin/ruroco-client wizard
+   ```
+
+2. move the `[commands]` section from `/etc/ruroco/config.toml` to `/etc/ruroco/commands.toml`, replacing the examples the
+   wizard put there. Commands that run longer than 30 seconds need a `timeout_sec`
+3. remove `ntp` from `/etc/ruroco/config.toml` and add
+
+   ```toml
+   blocklist_dir = "/var/lib/ruroco"
+   socket_dir = "/run/ruroco"
+   # only if clients connect from private IPs, e.g. in a LAN
+   # allow_non_routable_ips = true
+   ```
+
+4. remove the old state and restart. Dropping the old blocklist is safe, since 0.15.0 rejects all packets sent by 0.14.x
+
+   ```shell
+   sudo rm -f /etc/ruroco/blocklist.msgpck /etc/ruroco/ruroco.socket
+   sudo systemctl reset-failed ruroco.service ruroco-commander.service
+   sudo systemctl restart ruroco-commander.service ruroco.socket ruroco.service
+   ```
 
 ## security
 

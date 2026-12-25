@@ -11,7 +11,8 @@ ruroco follows SemVer. Security fixes land on the latest minor release; older mi
 
 | Version  | Supported          | Notes                                                              |
 | -------- | ------------------ | ------------------------------------------------------------------ |
-| 0.14.x   | :white_check_mark: | Current line. AES-256-GCM-SIV packets, Ed25519-signed releases.    |
+| 0.15.x   | :white_check_mark: | Current line. AES-256-GCM-SIV packets, Ed25519-signed releases.    |
+| 0.14.x   | :x:                | AES-256-GCM packets, incompatible with 0.15.x. Upgrade.            |
 | < 0.14.0 | :x:                | Pre-signing releases; updates cannot be verified. Upgrade.         |
 
 When a fix ships, update with `ruroco-client update` (client) and `ruroco-client update --server` (server binaries);

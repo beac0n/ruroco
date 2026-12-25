@@ -1,6 +1,6 @@
 [package]
 name = "ruroco"
-version = "0.14.2"
+version = "0.15.0"
 edition = "2021"
 repository = "https://github.com/beac0n/ruroco"
 # Determined empirically: the highest rust-version among all resolved dependencies (including
