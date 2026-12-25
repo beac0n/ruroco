@@ -1,6 +1,6 @@
 [package]
 name = "ruroco"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2021"
 repository = "https://github.com/beac0n/ruroco"
 # Determined empirically: the highest rust-version among all resolved dependencies (including
@@ -81,9 +81,7 @@ opt-level = 0
 
 [profile.release]
 opt-level = "z"       # Optimize for binary size
-# Debug info is kept in the shipped binary (not stripped) so a crash can be symbolized directly
-# from the release artifact; this trades a larger binary for that.
-debug = true          # debug information
+strip = true          # Automatically strip symbols from the binary
 lto = true            # Enable Link Time Optimization
 codegen-units = 1     # Optimize for single codegen unit (better performance)
 panic = 'abort'       # Abort on panic (smaller binary size)

@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 /// Hard ceiling on a single downloaded asset (binary or signature). Release binaries are a few
 /// MB; this only guards against a misbehaving or compromised server making the client allocate
 /// unbounded memory.
-const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 
 impl Updater {
     pub(super) fn check_if_writable(path: &Path) -> anyhow::Result<bool> {

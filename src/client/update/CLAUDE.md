@@ -47,7 +47,9 @@ durations so tests can use a short one; `http_agent()` is the production wrapper
 
 `github.rs`'s release lookup requests `per_page=100` (GitHub defaults to 30) and reports how many
 releases it searched when a `--version` isn't found. Downloads are capped at `MAX_DOWNLOAD_BYTES`
-(100 MB) in `filesystem.rs` to bound memory against a misbehaving server.
+(200 MB) in `filesystem.rs` to bound memory against a misbehaving server. 0.15.0 clients have a
+100 MB cap and cannot install anything larger, so the release job fails if a binary exceeds that.
+Keep release binaries stripped: unstripped, `client-ui` was 114 MB.
 
 Tests: `Updater` exposes overridable `public_key_pem` and `releases_url` fields so tests inject a
 generated keypair and a local HTTP server instead of hitting GitHub. Network-dependent tests are

@@ -172,6 +172,13 @@ jobs:
           mv target/x86_64-unknown-linux-gnu/release/client_ui client-ui-${{ env.TAG_NAME }}-x86_64-linux
           mv target/x86_64-unknown-linux-gnu/release/commander commander-${{ env.TAG_NAME }}-x86_64-linux
           mv target/x86_64-unknown-linux-gnu/release/server server-${{ env.TAG_NAME }}-x86_64-linux
+      - name: Check Binary Sizes
+        run: |
+          too_big=$(find . -maxdepth 1 -name "*-${{ env.TAG_NAME }}-x86_64-linux" -size +104857600c)
+          if [ -n "$too_big" ]; then
+            echo "exceeds the 100 MB download limit of 0.15.0 clients: $too_big"
+            exit 1
+          fi
       - name: Sign Binaries
         run: |
           printf '%s' "${{ secrets.RUROCO_SIGNING_KEY }}" > release_ed25519.key

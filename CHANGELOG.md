@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2026-12-25
+
+### Changed
+
+- Build: release binaries no longer contain debug symbols
+
+### Fixed
+
+- Client: `update` failed with 0.15.0 as the target, because its `client-ui` binary exceeded the client's own 100 MB
+  download limit. Release binaries are small again, and the limit is now 200 MB
+
 ## [0.15.0] - 2026-12-25
 
 **BREAKING: 0.15.0 is a breaking release. Clients and servers must be updated together, and existing server configs must
@@ -685,6 +696,8 @@ Refactored User Interface
 ### Added
 
 - Initial Release
+
+[0.15.1]: https://github.com/beac0n/ruroco/compare/v0.15.0..v0.15.1
 
 [0.15.0]: https://github.com/beac0n/ruroco/compare/v0.14.2..v0.15.0
 
